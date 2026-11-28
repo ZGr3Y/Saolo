@@ -1,0 +1,684 @@
+{
+  "name": "Job Market Ingestion (Greenhouse + JobStream)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 10
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        0,
+        160
+      ],
+      "id": "619be1a7-d14b-494b-b530-9e3350340b9d",
+      "name": "Schedule Trigger"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -20
+      ],
+      "id": "0a1b2c3d-0000-4000-8000-000000000000",
+      "name": "When clicking Execute workflow"
+    },
+    {
+      "parameters": {
+        "url": "https://boards-api.greenhouse.io/v1/boards/gitlab/jobs?content=true",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        240,
+        0
+      ],
+      "id": "89e244f0-21aa-443d-9e29-f4069441b200",
+      "name": "HTTP Request (Greenhouse)"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "a1b2c3d4-0001-4000-8000-000000000001",
+              "leftValue": "={{ Array.isArray($json.jobs) ? $json.jobs.length : 0 }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        460,
+        0
+      ],
+      "id": "b1c2d3e4-1111-4000-8000-000000000001",
+      "name": "If Greenhouse Non-Empty"
+    },
+    {
+      "parameters": {
+        "fieldToSplitOut": "jobs",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1.1,
+      "position": [
+        700,
+        -60
+      ],
+      "id": "ddd889cb-f0d6-409d-a7ab-071b77575010",
+      "name": "Split Out"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "5ed24438-289f-44cd-b515-1614dc405204",
+              "name": "source",
+              "value": "greenhouse",
+              "type": "string"
+            },
+            {
+              "id": "9b02ad7e-b28f-4b6d-a2bd-7599f43310e6",
+              "name": "source_id",
+              "value": "={{ String($json.id) }}",
+              "type": "string"
+            },
+            {
+              "id": "790c4707-830d-4d20-b5e2-5423d5e6c0ca",
+              "name": "title",
+              "value": "={{ ($json.title ?? '').trim() }}",
+              "type": "string"
+            },
+            {
+              "id": "d97b4ca6-ca4b-4529-a8f2-f4ae6d1de28e",
+              "name": "company",
+              "value": "={{ ($json.company_name ?? '').trim() }}",
+              "type": "string"
+            },
+            {
+              "id": "178dc73c-68b3-4bb4-bbeb-62857a151125",
+              "name": "location",
+              "value": "={{ ($json.location?.name ?? '').trim() }}",
+              "type": "string"
+            },
+            {
+              "id": "56efae96-74d9-49a3-b92e-8648190f131e",
+              "name": "description",
+              "value": "={{ $json.content ?? '' }}",
+              "type": "string"
+            },
+            {
+              "id": "375390c4-bbfa-4680-a302-81f1097090c1",
+              "name": "url",
+              "value": "={{ ($json.absolute_url ?? '').trim() }}",
+              "type": "string"
+            },
+            {
+              "id": "1b91e08a-a8e2-4f9e-b110-123456789001",
+              "name": "removed",
+              "value": "={{ false }}",
+              "type": "boolean"
+            },
+            {
+              "id": "1b91e08a-a8e2-4f9e-b110-123456789002",
+              "name": "source_updated_at",
+              "value": "={{ $json.updated_at ?? $json.first_published ?? '' }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        940,
+        -60
+      ],
+      "id": "8566a8b2-f492-4b3d-8c1a-17ccdf7a871f",
+      "name": "Edit Fields"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH active_ids AS (\n    SELECT jsonb_array_elements_text($1::jsonb) AS source_id\n),\nmarked_removed AS (\n    UPDATE job_listings\n    SET removed = TRUE,\n        removed_at = COALESCE(removed_at, NOW())\n    WHERE source = 'greenhouse'\n      AND removed IS NOT TRUE\n      AND source_id NOT IN (SELECT source_id FROM active_ids)\n    RETURNING source_id\n)\nINSERT INTO ingestion_checkpoints (source, last_checkpoint, last_run_at, last_status, last_count, details)\nVALUES (\n    'greenhouse',\n    NOW(),\n    NOW(),\n    'ok',\n    $2::integer,\n    'removed=' || (SELECT COUNT(*) FROM marked_removed)\n)\nON CONFLICT (source) DO UPDATE SET\n    last_checkpoint = EXCLUDED.last_checkpoint,\n    last_run_at = EXCLUDED.last_run_at,\n    last_status = EXCLUDED.last_status,\n    last_count = EXCLUDED.last_count,\n    details = EXCLUDED.details;",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json.jobs.map(j => String(j.id))), $json.jobs.length ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        700,
+        -220
+      ],
+      "id": "c1d2e3f4-2222-4000-8000-000000000002",
+      "name": "Reconcile Greenhouse Snapshot",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n    to_char(\n        (COALESCE(\n            (SELECT last_checkpoint FROM ingestion_checkpoints WHERE source = 'jobstream'),\n            NOW() - INTERVAL '24 hours'\n        ) - INTERVAL '5 minutes') AT TIME ZONE 'Europe/Stockholm',\n        'YYYY-MM-DD\"T\"HH24:MI:SS'\n    ) AS updated_after,\n    to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS run_started_at;",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        240,
+        300
+      ],
+      "id": "d1e2f3a4-3333-4000-8000-000000000003",
+      "name": "Get JobStream Checkpoint",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "https://jobstream.api.jobtechdev.se/v2/stream",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "updated-after",
+              "value": "={{ $json.updated_after }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "alwaysOutputData": true,
+      "position": [
+        460,
+        300
+      ],
+      "id": "e3edf5f6-8924-4fbf-bea8-36127d1e40c3",
+      "name": "HTTP Request (JobStream)"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "160d3cfb-b183-4192-a6c4-7e1fb795c886",
+              "leftValue": "={{ $json.identified_language ?? '' }}",
+              "rightValue": "en",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "160d3cfb-b183-4192-a6c4-7e1fb795c887",
+              "leftValue": "={{ Boolean($json.removed) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "false",
+                "singleValue": true
+              }
+            },
+            {
+              "id": "160d3cfb-b183-4192-a6c4-7e1fb795c888",
+              "leftValue": "={{ String($json.id ?? '') }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2.4,
+      "position": [
+        700,
+        180
+      ],
+      "id": "674c5dcd-7514-4c96-b684-018f732037c7",
+      "name": "Filter"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "d0c03d9d-e7ca-4e65-889b-8e2df7720ef6",
+              "name": "source",
+              "value": "jobstream",
+              "type": "string"
+            },
+            {
+              "id": "3f5d2b94-8758-483c-863a-82baa0e112fe",
+              "name": "source_id",
+              "value": "={{ String($json.id) }}",
+              "type": "string"
+            },
+            {
+              "id": "e1fb42cc-ba89-4e0c-aa4b-23179de03b34",
+              "name": "title",
+              "value": "={{ ($json.headline ?? '').trim() }}",
+              "type": "string"
+            },
+            {
+              "id": "3148094e-e344-4b0d-8afa-42e39e6ca676",
+              "name": "company",
+              "value": "={{ ($json.employer?.name ?? '').trim() }}",
+              "type": "string"
+            },
+            {
+              "id": "7d8db1ec-0677-46d3-80ef-15d5e39de0ce",
+              "name": "location",
+              "value": "={{ ($json.workplace_address?.municipality ?? '').trim() }}",
+              "type": "string"
+            },
+            {
+              "id": "6c26c4ae-4555-44d2-90d8-be750d06ed96",
+              "name": "description",
+              "value": "={{ $json.description?.text ?? '' }}",
+              "type": "string"
+            },
+            {
+              "id": "655bbe3a-2112-419c-89b9-6c53cfba81f4",
+              "name": "url",
+              "value": "={{ ($json.webpage_url ?? '').trim() }}",
+              "type": "string"
+            },
+            {
+              "id": "655bbe3a-2112-419c-89b9-6c53cfba81f5",
+              "name": "removed",
+              "value": "={{ false }}",
+              "type": "boolean"
+            },
+            {
+              "id": "655bbe3a-2112-419c-89b9-6c53cfba81f6",
+              "name": "source_updated_at",
+              "value": "={{ $json.timestamp ? new Date(Number($json.timestamp)).toISOString() : '' }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        940,
+        180
+      ],
+      "id": "9dc4defa-7742-4e6b-b827-2f6484433082",
+      "name": "Edit Fields1"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "e1f2a3b4-4444-4000-8000-000000000004",
+              "leftValue": "={{ Boolean($json.removed) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            },
+            {
+              "id": "e1f2a3b4-4444-4000-8000-000000000005",
+              "leftValue": "={{ String($json.id ?? '') }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2.4,
+      "position": [
+        700,
+        360
+      ],
+      "id": "e1f2a3b4-4444-4000-8000-000000000006",
+      "name": "Filter JobStream Removed"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE job_listings\nSET removed = TRUE,\n    removed_at = COALESCE(\n        removed_at,\n        NULLIF($2, '')::timestamp AT TIME ZONE 'Europe/Stockholm',\n        NOW()\n    ),\n    source_updated_at = GREATEST(\n        source_updated_at,\n        NULLIF($2, '')::timestamp AT TIME ZONE 'Europe/Stockholm'\n    )\nWHERE source = 'jobstream'\n  AND source_id = $1\n  AND (\n      source_updated_at IS NULL\n      OR NULLIF($2, '') IS NULL\n      OR (NULLIF($2, '')::timestamp AT TIME ZONE 'Europe/Stockholm') >= source_updated_at\n  );",
+        "options": {
+          "queryReplacement": "={{ [ String($json.id), $json.removed_date ?? '' ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        940,
+        360
+      ],
+      "id": "f1a2b3c4-5555-4000-8000-000000000007",
+      "name": "Mark JobStream Removed",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "aggregate": "aggregateAllItemData",
+        "destinationFieldName": "data",
+        "include": "specifiedFields",
+        "fieldsToInclude": "id,timestamp,removed",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.aggregate",
+      "typeVersion": 1,
+      "position": [
+        700,
+        520
+      ],
+      "id": "a2b3c4d5-6666-4000-8000-000000000008",
+      "name": "Aggregate JobStream Batch"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO ingestion_checkpoints (source, last_checkpoint, last_run_at, last_status, last_count, details)\nVALUES (\n    'jobstream',\n    GREATEST(\n        COALESCE(to_timestamp(NULLIF($1::bigint, 0) / 1000.0), NOW() - INTERVAL '2 minutes'),\n        $3::timestamptz - INTERVAL '2 minutes'\n    ),\n    NOW(),\n    'ok',\n    $2::integer,\n    'stream_items=' || $2::text\n)\nON CONFLICT (source) DO UPDATE SET\n    last_checkpoint = GREATEST(ingestion_checkpoints.last_checkpoint, EXCLUDED.last_checkpoint),\n    last_run_at = EXCLUDED.last_run_at,\n    last_status = EXCLUDED.last_status,\n    last_count = EXCLUDED.last_count,\n    details = EXCLUDED.details;",
+        "options": {
+          "queryReplacement": "={{ [ Math.max(0, ...($json.data ?? []).map(x => Number(x.timestamp || 0))), ($json.data ?? []).filter(x => x && x.id).length, $('Get JobStream Checkpoint').first().json.run_started_at ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        940,
+        520
+      ],
+      "id": "b3c4d5e6-7777-4000-8000-000000000009",
+      "name": "Update JobStream Checkpoint",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        1180,
+        60
+      ],
+      "id": "2e7ffa38-1a7d-4d56-bce5-c8e8a01e4e8c",
+      "name": "Merge"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO job_listings (\n    source, source_id, title, company,\n    location, description, url, removed,\n    last_seen, source_updated_at, removed_at\n)\nVALUES (\n    $1, $2, NULLIF($3, ''), NULLIF($4, ''),\n    COALESCE($5, ''), COALESCE($6, ''), NULLIF($7, ''), COALESCE($8, FALSE),\n    NOW(), NULLIF($9, '')::timestamptz, CASE WHEN COALESCE($8, FALSE) THEN NOW() ELSE NULL END\n)\nON CONFLICT (source, source_id)\nDO UPDATE SET\n    title = COALESCE(EXCLUDED.title, job_listings.title),\n    company = COALESCE(EXCLUDED.company, job_listings.company),\n    location = COALESCE(EXCLUDED.location, job_listings.location),\n    description = COALESCE(EXCLUDED.description, job_listings.description),\n    url = COALESCE(EXCLUDED.url, job_listings.url),\n    removed = EXCLUDED.removed,\n    last_seen = NOW(),\n    source_updated_at = COALESCE(EXCLUDED.source_updated_at, job_listings.source_updated_at),\n    removed_at = CASE WHEN EXCLUDED.removed THEN COALESCE(job_listings.removed_at, NOW()) ELSE NULL END\nWHERE job_listings.source_updated_at IS NULL\n   OR EXCLUDED.source_updated_at IS NULL\n   OR EXCLUDED.source_updated_at >= job_listings.source_updated_at;",
+        "options": {
+          "queryReplacement": "={{ [ $json.source, $json.source_id, $json.title, $json.company, $json.location, $json.description, $json.url, $json.removed ?? false, $json.source_updated_at ?? '' ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        1400,
+        60
+      ],
+      "id": "5a295a18-f298-468a-87a4-dc6f7ba82c98",
+      "name": "Execute a SQL query",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "When clicking Execute workflow": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request (Greenhouse)",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Get JobStream Checkpoint",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request (Greenhouse)",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Get JobStream Checkpoint",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Request (Greenhouse)": {
+      "main": [
+        [
+          {
+            "node": "If Greenhouse Non-Empty",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Greenhouse Non-Empty": {
+      "main": [
+        [
+          {
+            "node": "Split Out",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Reconcile Greenhouse Snapshot",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Split Out": {
+      "main": [
+        [
+          {
+            "node": "Edit Fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Edit Fields": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get JobStream Checkpoint": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request (JobStream)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Request (JobStream)": {
+      "main": [
+        [
+          {
+            "node": "Filter",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Filter JobStream Removed",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Aggregate JobStream Batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter": {
+      "main": [
+        [
+          {
+            "node": "Edit Fields1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Edit Fields1": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Filter JobStream Removed": {
+      "main": [
+        [
+          {
+            "node": "Mark JobStream Removed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Aggregate JobStream Batch": {
+      "main": [
+        [
+          {
+            "node": "Update JobStream Checkpoint",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge": {
+      "main": [
+        [
+          {
+            "node": "Execute a SQL query",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "timezone": "Europe/Rome"
+  },
+  "active": true,
+  "id": "GSaqA5IGpEqRNJGl",
+  "tags": []
+}

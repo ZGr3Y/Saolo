@@ -1,0 +1,13 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Backups, SQLite artifacts, local scratch
+*.bak
+*.sqlite
+*.sqlite-*
+*.db
+*.log
+__pycache__/
+.DS_Store

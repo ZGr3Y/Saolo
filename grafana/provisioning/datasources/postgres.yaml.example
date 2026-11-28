@@ -1,0 +1,25 @@
+# Template for fresh installations without an existing grafana_data volume.
+# On an environment with an already-configured datasource in grafana_data,
+# do NOT mount this directly over /etc/grafana/provisioning/datasources unless
+# GRAFANA_READER_PASSWORD in .env matches the PostgreSQL grafana_reader password,
+# otherwise Grafana will overwrite the stored credential in grafana.db.
+apiVersion: 1
+
+datasources:
+  - name: grafana-postgresql-datasource
+    type: grafana-postgresql-datasource
+    uid: eg5o2qjmpr18ge
+    access: proxy
+    url: jobs-db:5432
+    user: grafana_reader
+    editable: true
+    jsonData:
+      database: jobs
+      sslmode: disable
+      postgresVersion: 1600
+      maxOpenConns: 100
+      maxIdleConns: 100
+      maxIdleConnsAuto: true
+      connMaxLifetime: 14400
+    secureJsonData:
+      password: ${GRAFANA_READER_PASSWORD}
