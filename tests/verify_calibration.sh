@@ -162,7 +162,7 @@ INSERT INTO tech_cases VALUES
     ('t03', 'Head of Product', 'You will be at the helm of innovation and take the helm of strategy.', ARRAY[]::TEXT[]),
     ('t04', 'Platform Engineer', 'Ship Helm charts on Kubernetes.', ARRAY['Helm', 'Kubernetes']),
     ('t05', 'Robotics Engineer', 'The drone must be ready to react to terrain variations.', ARRAY[]::TEXT[]),
-    ('t06', 'Frontend Engineer', 'Build UIs with React and Next.js.', ARRAY['React']),
+    ('t06', 'Frontend Engineer', 'Build UIs with React and Next.js.', ARRAY['Next.js', 'React']),
     ('t07', 'Payments Lead', 'Design and build new banking rails, payment rails and bank rails with partner rails.', ARRAY[]::TEXT[]),
     ('t08', 'Backend Engineer', 'Work in our Ruby on Rails monolith and GitLab Rails; Ruby/Rails experience.', ARRAY['Ruby', 'Ruby on Rails']),
     ('t09', 'Marketing Manager', 'Your contributions spark real impact and spark creativity.', ARRAY[]::TEXT[]),
@@ -350,6 +350,7 @@ variables = {v["name"]: v for v in dash["templating"]["list"]}
 want_labels = {
     "search": "Ricerca", "work_mode": "Modalità Lavoro", "seniority_source": "Origine Seniority",
     "seniority": "Seniority", "source": "Fonte", "company": "Azienda", "status": "Stato",
+    "salary_band": "Fascia Stipendio",
 }
 for name, label in want_labels.items():
     if name not in variables or variables[name].get("label") != label:
@@ -371,7 +372,7 @@ for p in dash["panels"]:
 
 # 4b. Panel queries: every listing panel honours every filter; search uses the GIN-indexed tsvector.
 panels = {p["id"]: p for p in dash["panels"]}
-unfiltered = {100, 15}
+unfiltered = {100, 15, 26}  # 26: technology candidates (corpus-wide discovery)
 junior_panels = {3, 9, 13}
 for pid, p in panels.items():
     if pid in unfiltered:
@@ -404,7 +405,7 @@ def all_values(col):
     rows = reader(f"SELECT DISTINCT {col} FROM v_job_listings_enriched ORDER BY 1;\n").splitlines()
     return ",".join("'" + r.replace("'", "''") + "'" for r in rows)
 
-ALL = {name: all_values(name) for name in ("source", "company", "seniority", "work_mode", "seniority_source")}
+ALL = {name: all_values(name) for name in ("source", "company", "seniority", "work_mode", "seniority_source", "salary_band")}
 
 def sqlstr(val):
     return "'" + val.replace("'", "''") + "'"

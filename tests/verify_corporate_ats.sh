@@ -452,6 +452,7 @@ def substitute(raw_sql, companies="'GitLab','Adyen','Spotify'"):
     s = s.replace("${seniority:sqlstring}", "'Senior','Junior / Entry','Mid / Intermediate','Non specificato'")
     s = s.replace("${seniority_source:sqlstring}", "'api_native','title_rule','years_regex','unclassified'")
     s = s.replace("${work_mode:sqlstring}", "'Remote','Hybrid','Onsite','Non specificato'")
+    s = s.replace("${salary_band:sqlstring}", "'Non dichiarato','< 30k','30k-50k','50k-80k','80k-120k','120k+'")
     s = s.replace("${search:sqlstring}", "''")
     s = s.replace("${status:sqlstring}", "'active'")
     s = re.sub(r"\$__timeFilter\(([^)]+)\)", r"\1 >= NOW() - INTERVAL '3650 days'", s)

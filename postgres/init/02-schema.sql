@@ -42,6 +42,19 @@ ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS seniority TEXT NOT NULL DEFAUL
 ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS seniority_source TEXT NOT NULL DEFAULT 'unclassified';
 ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS search_tsv TSVECTOR;
 ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS department TEXT;
+-- Salary: raw structured inputs from the source, and Compute-on-Write normalized values.
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS salary_raw_min NUMERIC;
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS salary_raw_max NUMERIC;
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS salary_raw_currency TEXT;
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS salary_raw_period TEXT;
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS salary_min NUMERIC;
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS salary_max NUMERIC;
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS salary_currency TEXT;
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS salary_period TEXT;
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS salary_source TEXT;
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS salary_min_eur_year INTEGER;
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS salary_max_eur_year INTEGER;
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS skill_terms TEXT[];
 
 -- Normalize legacy NULL removed/removed_at/board/whitespace before enforcing CHECK constraints.
 UPDATE job_listings
@@ -108,6 +121,17 @@ BEGIN
         ALTER TABLE job_listings
             ADD CONSTRAINT chk_job_listings_seniority_source
             CHECK (seniority_source IN ('api_native', 'title_rule', 'years_regex', 'unclassified'));
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_job_listings_salary') THEN
+        ALTER TABLE job_listings
+            ADD CONSTRAINT chk_job_listings_salary
+            CHECK (
+                (salary_source IS NULL AND salary_min_eur_year IS NULL AND salary_max_eur_year IS NULL)
+                OR (salary_source IN ('api_native', 'text_regex')
+                    AND salary_period IN ('year', 'month', 'week', 'day', 'hour')
+                    AND salary_min_eur_year BETWEEN 5000 AND 1000000
+                    AND salary_max_eur_year BETWEEN salary_min_eur_year AND 1000000)
+            );
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_job_listings_min_years') THEN
         ALTER TABLE job_listings
@@ -254,6 +278,32 @@ SET
 FROM ingestion_checkpoints c
 WHERE (s.source_key = 'greenhouse:gitlab' AND c.source = 'greenhouse')
    OR (s.source_key = 'jobstream' AND c.source = 'jobstream');
+
+-- 4b. Versioned currency rates used to normalize salaries to EUR. Indicative reference rates:
+-- edit a row (or add a currency) and run SELECT refresh_job_listings_derived(); to re-normalize.
+CREATE TABLE IF NOT EXISTS currency_rates (
+    currency TEXT PRIMARY KEY CHECK (currency ~ '^[A-Z]{3}$'),
+    eur_per_unit NUMERIC(14, 8) NOT NULL CHECK (eur_per_unit > 0),
+    as_of DATE NOT NULL
+);
+
+INSERT INTO currency_rates AS r (currency, eur_per_unit, as_of) VALUES
+    ('EUR', 1.0,     DATE '2026-11-29'),
+    ('USD', 0.86,    DATE '2026-11-29'),
+    ('GBP', 1.15,    DATE '2026-11-29'),
+    ('CHF', 1.07,    DATE '2026-11-29'),
+    ('CAD', 0.62,    DATE '2026-11-29'),
+    ('AUD', 0.56,    DATE '2026-11-29'),
+    ('NZD', 0.51,    DATE '2026-11-29'),
+    ('SGD', 0.66,    DATE '2026-11-29'),
+    ('SEK', 0.091,   DATE '2026-11-29'),
+    ('NOK', 0.085,   DATE '2026-11-29'),
+    ('DKK', 0.134,   DATE '2026-11-29'),
+    ('PLN', 0.235,   DATE '2026-11-29'),
+    ('INR', 0.0101,  DATE '2026-11-29')
+ON CONFLICT (currency) DO UPDATE
+SET eur_per_unit = EXCLUDED.eur_per_unit, as_of = EXCLUDED.as_of
+WHERE (r.eur_per_unit, r.as_of) IS DISTINCT FROM (EXCLUDED.eur_per_unit, EXCLUDED.as_of);
 
 -- 5. Deterministic text cleanup, geography, work-mode, and seniority cascade functions
 --    (all SECURITY INVOKER with explicit locked search_path).
@@ -623,6 +673,283 @@ BEGIN
 END;
 $$;
 
+-- Employer names: strip registry-number prefixes some boards prepend
+-- ("200510503Z Thermo Fisher Scientific Pte. Ltd." -> "Thermo Fisher Scientific Pte. Ltd.").
+CREATE OR REPLACE FUNCTION normalize_company_name(p_company TEXT)
+RETURNS TEXT
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+    SELECT NULLIF(BTRIM(regexp_replace(COALESCE(p_company, ''), '^\s*\d{8,9}[A-Za-z]\s+(?=\S)', '')), '');
+$$;
+
+-- Salary normalization. Amounts are kept in the declared currency/period and normalized to
+-- annual EUR through the versioned currency_rates table. Provenance: api_native (structured
+-- source fields) or text_regex (explicit amounts in the cleaned description).
+CREATE OR REPLACE FUNCTION parse_salary_amount(p_number TEXT, p_k TEXT)
+RETURNS NUMERIC
+LANGUAGE plpgsql
+IMMUTABLE
+PARALLEL SAFE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_num TEXT := BTRIM(COALESCE(p_number, ''));
+    v_value NUMERIC;
+BEGIN
+    IF v_num = '' THEN
+        RETURN NULL;
+    END IF;
+    IF v_num ~ '^\d{1,3}(([.,'']\s?|\s)\d{3})+([.,]\d{1,2})?$' THEN
+        -- Grouped thousands ("85,200", "60.000", "35 000", "94, 584"), optional cents.
+        v_value := regexp_replace(regexp_replace(v_num, '[.,]\d{1,2}$', ''), '\D', '', 'g')::NUMERIC;
+    ELSE
+        v_value := replace(v_num, ',', '.')::NUMERIC;
+    END IF;
+    IF COALESCE(p_k, '') <> '' THEN
+        v_value := v_value * 1000;
+    END IF;
+    RETURN v_value;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION normalize_salary_period(p_raw TEXT)
+RETURNS TEXT
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+    SELECT CASE
+        WHEN p_raw IS NULL OR BTRIM(p_raw) = '' THEN NULL
+        WHEN lower(p_raw) ~ '(hour|\mhr\M|stunde|heure|timme)' THEN 'hour'
+        WHEN lower(p_raw) ~ '(month|monat|mois|månad|mese)' THEN 'month'
+        WHEN lower(p_raw) ~ '(week|woche|semaine|vecka)' THEN 'week'
+        WHEN lower(p_raw) ~ '(\mday\M|daily|\mtag\M|jour)' THEN 'day'
+        WHEN lower(p_raw) ~ '(year|annual|annum|\myr\M|jahr|\man\M|\mår\M|anno)' THEN 'year'
+        ELSE NULL
+    END;
+$$;
+
+CREATE OR REPLACE FUNCTION derive_job_salary(
+    p_raw_min NUMERIC,
+    p_raw_max NUMERIC,
+    p_raw_currency TEXT,
+    p_raw_period TEXT,
+    p_clean_desc TEXT
+)
+RETURNS TABLE (
+    salary_min NUMERIC,
+    salary_max NUMERIC,
+    salary_currency TEXT,
+    salary_period TEXT,
+    salary_source TEXT,
+    salary_min_eur_year INTEGER,
+    salary_max_eur_year INTEGER
+)
+LANGUAGE plpgsql
+STABLE
+PARALLEL SAFE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    -- Currency markers: symbols with their country prefixes, ISO codes, Scandinavian "kr".
+    c_sym CONSTANT TEXT := '(ca\$|c\$|au\$|a\$|nz\$|s\$|us\$|\$|€|£|usd|eur|gbp|chf|cad|aud|nzd|sgd|sek|nok|dkk|pln|inr|kr)';
+    c_code CONSTANT TEXT := '(usd|eur|gbp|chf|cad|aud|nzd|sgd|sek|nok|dkk|pln|inr)';
+    c_num CONSTANT TEXT := '(\d{1,3}(?:(?:[.,'']\s?|\s)\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d+)?)';
+    c_sep CONSTANT TEXT := '\s*(?:-\s*to\s*-|-|–|—|to|bis|and|à)\s*';
+    c_context CONSTANT TEXT := '\m(salary|salaries|compensation|pay|base|gehalt|jahresgehalt|monatsgehalt|vergütung|lön|månadslön|salaire|rémunération|stipendio|ral|retribuzione)\M';
+    -- Amounts that are not pay: funding, revenue, perks, equity.
+    c_not_pay_before CONSTANT TEXT := '(raised|raise|funding|funded|revenue|valuation|series [a-f]\M|investment|invested|turnover|\marr\M|backed|assets|grant|budget|stock|equity|\mrsu|options|bonus|\mstipends?\M|allowance|reimburs|referral|401)';
+    c_not_pay_after CONSTANT TEXT := '^\s*((m|mm|mn|bn|b|million|billion|mio|mrd)\M|(signing|sign-on|sign on|annual|performance|referral|relocation|retention)?\s*(bonus|equity|stock|stipend|allowance|budget|in funding|funding|in revenue|revenue))';
+    -- A single amount must end there: no more digits, no "k", no range continuation.
+    c_not_range CONSTANT TEXT := '(?!\s?k\M|[.,]?\d|\s*(?:-|–|—|to)\s*[^\s\d]{0,3}\s?\d)';
+    c_factor CONSTANT JSONB := '{"year": 1, "month": 12, "week": 52, "day": 260, "hour": 2080}';
+    -- Working time ("based on 40 hours per week") is not a pay period.
+    c_workload CONSTANT TEXT := '\d+(?:[.,]\d+)?\s*(?:hours?|hrs?|h|stunden|std\.?|heures|timmar)\s*(?:per|a|an|/|pro|par|i)\s*(?:week|woche|semaine|veckan?|month|monat)';
+    -- Typographic spaces and hyphens (U+00A0, U+2007, U+2009, U+202F / U+2010-U+2012, U+2212) read as ASCII.
+    v_text TEXT := translate(lower(COALESCE(p_clean_desc, '')), '    ‐‑‒−', '    ----');
+    v_patterns TEXT[];
+    v_kind TEXT;
+    v_idx INTEGER;
+    v_n INTEGER;
+    v_pos INTEGER;
+    v_hit TEXT;
+    v_m TEXT[];
+    v_before TEXT;
+    v_after TEXT;
+    v_sym TEXT;
+    v_code TEXT;
+    v_lo NUMERIC;
+    v_hi NUMERIC;
+    v_period TEXT;
+    v_rate NUMERIC;
+BEGIN
+    salary_min := NULL; salary_max := NULL; salary_currency := NULL; salary_period := NULL;
+    salary_source := NULL; salary_min_eur_year := NULL; salary_max_eur_year := NULL;
+
+    IF COALESCE(p_raw_min, p_raw_max) IS NOT NULL AND BTRIM(COALESCE(p_raw_currency, '')) <> '' THEN
+        -- Tier 1: structured source fields.
+        v_lo := LEAST(COALESCE(p_raw_min, p_raw_max), COALESCE(p_raw_max, p_raw_min));
+        v_hi := GREATEST(COALESCE(p_raw_min, p_raw_max), COALESCE(p_raw_max, p_raw_min));
+        v_code := upper(BTRIM(p_raw_currency));
+        v_period := normalize_salary_period(p_raw_period);
+        salary_source := 'api_native';
+    ELSE
+        -- Tier 2: explicit amounts in the description. Patterns are tried in order; every
+        -- occurrence of a pattern is checked against its sentence context before it is accepted.
+        v_patterns := ARRAY[
+            -- 1: "$85,200 - $144,000 USD", "£50k–£70k", "CA$120,000 - CA$150,000"
+            c_sym || '\s?' || c_num || '\s?(k)?' || c_sep || '(?:' || substr(c_sym, 2, length(c_sym) - 2) || ')?\s?' || c_num || '\s?(k)?(?:\s?' || c_code || '(?![[:alpha:]]))?',
+            -- 2: "60.000 - 80.000 EUR", "35 000 - 45 000 kr"
+            c_num || '\s?(k)?' || c_sep || c_num || '\s?(k)?\s?' || c_sym || '(?![[:alpha:]])',
+            -- 3: "Salary: €55,000" (never the start of a range rejected above)
+            c_context || '[^.;$€£\d]{0,30}' || c_sym || '\s?' || c_num || '\s?(k)?' || c_not_range,
+            -- 4: "Gehalt ab 55.000 EUR"
+            c_context || '[^.;$€£\d]{0,30}' || c_num || '\s?(k)?\s?' || c_sym || '(?![[:alpha:]])' || c_not_range
+        ];
+        <<patterns>>
+        FOR v_idx IN 1 .. array_length(v_patterns, 1) LOOP
+            FOR v_n IN 1 .. 10 LOOP
+                v_pos := regexp_instr(v_text, v_patterns[v_idx], 1, v_n);
+                EXIT WHEN v_pos = 0;
+                v_hit := regexp_substr(v_text, v_patterns[v_idx], 1, v_n);
+                v_m := regexp_match(v_hit, '^' || v_patterns[v_idx]);
+                -- Context: the same sentence before the amount, and the text right after it.
+                v_before := regexp_replace(substr(v_text, GREATEST(v_pos - 80, 1), v_pos - GREATEST(v_pos - 80, 1)), '^.*[.;!?]\s', '');
+                v_after := substr(v_text, v_pos + length(v_hit), 60);
+                CONTINUE WHEN v_before ~ c_not_pay_before OR v_after ~ c_not_pay_after;
+
+                IF v_idx = 1 THEN
+                    -- A "k" written only on the upper bound applies to both: "$70-80k".
+                    v_sym := v_m[1]; v_lo := parse_salary_amount(v_m[2], COALESCE(v_m[3], v_m[5]));
+                    v_hi := parse_salary_amount(v_m[4], v_m[5]); v_code := v_m[6];
+                ELSIF v_idx = 2 THEN
+                    v_lo := parse_salary_amount(v_m[1], COALESCE(v_m[2], v_m[4])); v_hi := parse_salary_amount(v_m[3], v_m[4]);
+                    v_sym := v_m[5]; v_code := NULL;
+                ELSIF v_idx = 3 THEN
+                    v_sym := v_m[2]; v_lo := parse_salary_amount(v_m[3], v_m[4]); v_hi := v_lo; v_code := NULL;
+                ELSE
+                    v_lo := parse_salary_amount(v_m[2], v_m[3]); v_hi := v_lo; v_sym := v_m[4]; v_code := NULL;
+                END IF;
+                IF v_hi < v_lo THEN
+                    SELECT LEAST(v_lo, v_hi), GREATEST(v_lo, v_hi) INTO v_lo, v_hi;
+                END IF;
+                CONTINUE WHEN v_lo IS NULL OR v_lo <= 0 OR v_hi > v_lo * 15;
+
+                v_code := upper(COALESCE(v_code, CASE v_sym
+                    WHEN '$' THEN 'USD' WHEN 'us$' THEN 'USD' WHEN 'ca$' THEN 'CAD' WHEN 'c$' THEN 'CAD'
+                    WHEN 'au$' THEN 'AUD' WHEN 'a$' THEN 'AUD' WHEN 'nz$' THEN 'NZD' WHEN 's$' THEN 'SGD'
+                    WHEN '€' THEN 'EUR' WHEN '£' THEN 'GBP' WHEN 'kr' THEN 'SEK'
+                    ELSE v_sym END));
+                -- Period: right after the amount, else a qualifier earlier in the sentence.
+                v_period := COALESCE(
+                    normalize_salary_period(substring(regexp_replace(v_after, c_workload, ' ', 'g') FROM
+                        '^[^.;]{0,25}?(per hour|/\s?h(?:ou)?r\M|/h\M|hourly|an hour|pro stunde|de l.heure|/heure|per timme|per month|/\s?mo(?:nth)?\M|monthly|a month|pro monat|/monat|monatlich|par mois|/mois|mensuel|per månad|i månaden|al mese|mensile|per week|weekly|per day|daily|/\s?day|day rate|par jour|per year|/\s?y(?:ea)?r\M|annual|annually|per annum|p\.\s?a\.|yearly|a year|pro jahr|/jahr|jährlich|par an\M|annuel|per år|om året|all.anno|annuo)')),
+                    normalize_salary_period(substring(v_before FROM
+                        '(hourly|stundenlohn|monthly|monatsgehalt|månadslön|day rate|tagessatz|annual|jahresgehalt|\mral\M|yearly)'))
+                );
+                salary_source := 'text_regex';
+                EXIT patterns;
+            END LOOP;
+        END LOOP;
+    END IF;
+
+    IF salary_source IS NULL THEN
+        RETURN NEXT;
+        RETURN;
+    END IF;
+
+    -- No declared period: infer from magnitude (annual pay >= 12k, monthly >= 1k, hourly < 300).
+    v_period := COALESCE(v_period, CASE
+        WHEN v_hi >= 12000 THEN 'year'
+        WHEN v_hi >= 1000 THEN 'month'
+        WHEN v_hi < 300 THEN 'hour'
+    END);
+    SELECT r.eur_per_unit INTO v_rate FROM currency_rates r WHERE r.currency = v_code;
+
+    IF v_period IS NULL OR v_rate IS NULL
+       OR round(v_lo * (c_factor->>v_period)::NUMERIC * v_rate) NOT BETWEEN 5000 AND 1000000
+       OR round(v_hi * (c_factor->>v_period)::NUMERIC * v_rate) NOT BETWEEN 5000 AND 1000000 THEN
+        salary_source := NULL;
+        RETURN NEXT;
+        RETURN;
+    END IF;
+
+    salary_min := v_lo;
+    salary_max := v_hi;
+    salary_currency := v_code;
+    salary_period := v_period;
+    salary_min_eur_year := round(v_lo * (c_factor->>v_period)::NUMERIC * v_rate)::INTEGER;
+    salary_max_eur_year := round(v_hi * (c_factor->>v_period)::NUMERIC * v_rate)::INTEGER;
+    RETURN NEXT;
+END;
+$$;
+
+-- Dashboard salary band ("Fascia Stipendio") from the annual EUR midpoint; lower bounds inclusive.
+CREATE OR REPLACE FUNCTION salary_band_label(p_min_eur_year INTEGER, p_max_eur_year INTEGER)
+RETURNS TEXT
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+    SELECT CASE
+        WHEN p_min_eur_year IS NULL OR p_max_eur_year IS NULL THEN 'Non dichiarato'
+        WHEN (p_min_eur_year + p_max_eur_year) / 2.0 < 30000 THEN '< 30k'
+        WHEN (p_min_eur_year + p_max_eur_year) / 2.0 < 50000 THEN '30k-50k'
+        WHEN (p_min_eur_year + p_max_eur_year) / 2.0 < 80000 THEN '50k-80k'
+        WHEN (p_min_eur_year + p_max_eur_year) / 2.0 < 120000 THEN '80k-120k'
+        ELSE '120k+'
+    END;
+$$;
+
+-- Technology discovery: capitalised terms listed after skill phrases ("experience with X, Y and Z",
+-- "Kenntnisse in X und Y"). Stored per listing (Compute-on-Write, skill_terms); v_tech_candidates
+-- drops the terms tech_dictionary already matches, so promoting a term removes it from the candidates.
+CREATE OR REPLACE FUNCTION extract_skill_terms(p_clean_desc TEXT)
+RETURNS TEXT[]
+LANGUAGE plpgsql
+IMMUTABLE
+PARALLEL SAFE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    -- Skill-list phrases (EN/DE/FR); the list runs to the end of the clause ("Next.js" keeps its dot).
+    c_trigger CONSTANT TEXT := '(?:experience (?:with|in|using|of)|experienced (?:with|in)|proficien(?:t|cy) (?:in|with)|fluent in|knowledge of|familiar(?:ity)? with|expertise (?:in|with)|skilled in|hands-on (?:experience )?with|exposure to|working with|worked with|(?:tech|technology) stack(?: includes?)?|our stack|tools (?:like|such as)|technologies (?:like|such as)|frameworks? (?:like|such as)|languages? (?:like|such as)|platforms? (?:like|such as)|kenntnisse (?:in|von|mit)|erfahrung (?:mit|in)|connaissances? (?:de|en)|maîtrise (?:de|d.))[:\s]+((?:[^.;:!?•\n]|\.(?=[[:alnum:]])){3,200})';
+    -- Capitalised words and acronyms that are not technologies (generic nouns, roles, languages, regions).
+    c_stop CONSTANT TEXT := '^(a|an|the|and|or|our|your|their|other|similar|modern|strong|solid|good|excellent|basic|advanced|deep|proven|relevant|related|equivalent|etc|e\.g|i\.e|including|such|like|tools?|technologies|frameworks?|languages?|platforms?|systems?|services|solutions|experience|knowledge|skills?|years?|teams?|stakeholders?|customers?|clients?|partners?|data|cloud|software|hardware|engineering|development|design|marketing|sales|finance|operations|product|management|business|enterprise|legal|risk|compliance|compensation|revenue|equity|monitoring|routing|consumption|churn|agile|scrum|kanban|devops|devsecops|mlops|revops|fintech|saas|b2b|b2c|api|apis|ui|ux|crm|erp|kpis?|okrs?|seo|sem|ppc|it|hr|qa|ci|cd|ml|ai|bi|etl|elt|iot|llms?|gpt|nlp|product (management|owner)|customer success|financial institutions?|english|german|french|spanish|italian|dutch|portuguese|swedish|polish|mandarin|chinese|japanese|arabic|hindi|russian|turkish|(native|fluent|business) .*|wort|schrift|europe|emea|apac|latam|americas|us|usa|uk|eu|bachelor.*|master.*|phd|degree|mba|cpa|acca|cfa|office|windows|mac|macos)$';
+    v_terms TEXT[] := ARRAY[]::TEXT[];
+    v_list TEXT;
+    v_token TEXT;
+BEGIN
+    FOR v_list IN
+        SELECT m[1] FROM regexp_matches(COALESCE(p_clean_desc, ''), c_trigger, 'gi') AS m
+    LOOP
+        FOREACH v_token IN ARRAY regexp_split_to_array(v_list, '\s*(?:,|/|\||\(|\)|(?<!\+)\+(?!\+)|&|\m(?:and|or|und|oder|et|ou|as well as|plus)\M)\s*')
+        LOOP
+            v_token := BTRIM(regexp_replace(v_token, '^(?:e\.g\.?|i\.e\.?|such as|like|including|the|a|an)\s+', '', 'i'), ' -–:"''“”‘’');
+            -- One to three words, each Capitalised / ACRONYM / with . # + digits ("Next.js", "C++", "S3").
+            CONTINUE WHEN v_token !~ '^[A-Z0-9][A-Za-z0-9.#+\-]*( [A-Z0-9][A-Za-z0-9.#+\-]*){0,2}$';
+            CONTINUE WHEN length(v_token) < 2 OR length(v_token) > 30 OR v_token ~ '^[0-9.+\-]+$';
+            CONTINUE WHEN lower(v_token) ~ c_stop;
+            IF NOT v_token = ANY (v_terms) THEN
+                v_terms := v_terms || v_token;
+            END IF;
+        END LOOP;
+    END LOOP;
+    RETURN v_terms;
+END;
+$$;
+
 -- 6. Compute-on-Write BEFORE trigger (fires derived work only when relevant inputs change).
 CREATE OR REPLACE FUNCTION trg_job_listings_compute_derived()
 RETURNS TRIGGER
@@ -633,6 +960,7 @@ AS $$
 DECLARE
     v_clean_desc TEXT;
     v_class RECORD;
+    v_salary RECORD;
 BEGIN
     NEW.source := BTRIM(NEW.source);
     NEW.source_id := BTRIM(NEW.source_id);
@@ -641,7 +969,7 @@ BEGIN
         NEW.source_board := 'gitlab';
     END IF;
     NEW.title := NULLIF(BTRIM(NEW.title), '');
-    NEW.company := NULLIF(BTRIM(NEW.company), '');
+    NEW.company := normalize_company_name(NEW.company);
     NEW.location := COALESCE(BTRIM(NEW.location), '');
     NEW.url := NULLIF(BTRIM(NEW.url), '');
     NEW.raw_seniority := NULLIF(BTRIM(NEW.raw_seniority), '');
@@ -662,6 +990,8 @@ BEGIN
        OR NEW.raw_seniority IS DISTINCT FROM OLD.raw_seniority
        OR NEW.experience_required IS DISTINCT FROM OLD.experience_required
        OR NEW.work_mode IS DISTINCT FROM OLD.work_mode
+       OR (NEW.salary_raw_min, NEW.salary_raw_max, NEW.salary_raw_currency, NEW.salary_raw_period)
+          IS DISTINCT FROM (OLD.salary_raw_min, OLD.salary_raw_max, OLD.salary_raw_currency, OLD.salary_raw_period)
        OR NEW.search_tsv IS NULL THEN
 
         NEW.work_mode := derive_job_work_mode(
@@ -689,6 +1019,17 @@ BEGIN
         NEW.seniority_source := v_class.seniority_source;
         NEW.min_years_experience := v_class.min_years_experience;
 
+        SELECT * INTO v_salary
+        FROM derive_job_salary(NEW.salary_raw_min, NEW.salary_raw_max, NEW.salary_raw_currency, NEW.salary_raw_period, v_clean_desc);
+        NEW.salary_min := v_salary.salary_min;
+        NEW.salary_max := v_salary.salary_max;
+        NEW.salary_currency := v_salary.salary_currency;
+        NEW.salary_period := v_salary.salary_period;
+        NEW.salary_source := v_salary.salary_source;
+        NEW.salary_min_eur_year := v_salary.salary_min_eur_year;
+        NEW.salary_max_eur_year := v_salary.salary_max_eur_year;
+        NEW.skill_terms := extract_skill_terms(v_clean_desc);
+
         NEW.search_tsv :=
             setweight(to_tsvector('simple', COALESCE(NEW.title, '')), 'A')
             || setweight(to_tsvector('simple', COALESCE(NEW.company, '')), 'B')
@@ -705,7 +1046,7 @@ BEFORE INSERT OR UPDATE ON job_listings
 FOR EACH ROW
 EXECUTE FUNCTION trg_job_listings_compute_derived();
 
--- Re-apply the (re)calibrated derivation functions to stored rows. Only rows whose derived
+-- Re-apply the (re)calibrated derivation functions (seniority, geography, salary, company) to stored rows. Only rows whose derived
 -- values actually change are written (zero MVCC churn on an already-calibrated table).
 -- work_mode is only upgraded from 'Non specificato': explicit source values are not stored
 -- separately, so a derived value never overrides one that came from the source.
@@ -725,31 +1066,47 @@ BEGIN
             c.seniority,
             c.seniority_source,
             c.min_years_experience,
+            COALESCE(normalize_company_name(j.company), j.company) AS company,
+            s.salary_min, s.salary_max, s.salary_currency, s.salary_period, s.salary_source,
+            s.salary_min_eur_year, s.salary_max_eur_year,
+            extract_skill_terms(d.clean_desc) AS skill_terms,
             derive_job_country_or_area(j.source, j.location) AS country_or_area,
             CASE
                 WHEN j.work_mode = 'Non specificato' THEN derive_job_work_mode(j.location, j.title, NULL)
                 ELSE j.work_mode
             END AS work_mode
         FROM job_listings j
-        CROSS JOIN LATERAL classify_job_seniority(
-            j.title,
-            COALESCE(clean_job_text(COALESCE(j.description, '')), ''),
-            j.raw_seniority,
-            j.experience_required
-        ) c
+        CROSS JOIN LATERAL (SELECT COALESCE(clean_job_text(COALESCE(j.description, '')), '') AS clean_desc) d
+        CROSS JOIN LATERAL classify_job_seniority(j.title, d.clean_desc, j.raw_seniority, j.experience_required) c
+        CROSS JOIN LATERAL derive_job_salary(
+            j.salary_raw_min, j.salary_raw_max, j.salary_raw_currency, j.salary_raw_period, d.clean_desc
+        ) s
     )
     UPDATE job_listings j
     SET seniority = calc.seniority,
         seniority_source = calc.seniority_source,
         min_years_experience = calc.min_years_experience,
         country_or_area = calc.country_or_area,
-        work_mode = calc.work_mode
+        work_mode = calc.work_mode,
+        company = calc.company,
+        salary_min = calc.salary_min,
+        salary_max = calc.salary_max,
+        salary_currency = calc.salary_currency,
+        salary_period = calc.salary_period,
+        salary_source = calc.salary_source,
+        salary_min_eur_year = calc.salary_min_eur_year,
+        salary_max_eur_year = calc.salary_max_eur_year,
+        skill_terms = calc.skill_terms
     FROM calc
     WHERE j.source = calc.source
       AND j.source_id = calc.source_id
-      AND (j.seniority, j.seniority_source, j.min_years_experience, j.country_or_area, j.work_mode)
+      AND (j.seniority, j.seniority_source, j.min_years_experience, j.country_or_area, j.work_mode, j.company,
+           j.salary_min, j.salary_max, j.salary_currency, j.salary_period, j.salary_source,
+           j.salary_min_eur_year, j.salary_max_eur_year, j.skill_terms)
           IS DISTINCT FROM
-          (calc.seniority, calc.seniority_source, calc.min_years_experience, calc.country_or_area, calc.work_mode);
+          (calc.seniority, calc.seniority_source, calc.min_years_experience, calc.country_or_area, calc.work_mode, calc.company,
+           calc.salary_min, calc.salary_max, calc.salary_currency, calc.salary_period, calc.salary_source,
+           calc.salary_min_eur_year, calc.salary_max_eur_year, calc.skill_terms);
 
     GET DIAGNOSTICS v_updated = ROW_COUNT;
     RETURN v_updated;
@@ -785,7 +1142,7 @@ BEGIN
             COALESCE(BTRIM(x.source_board), '') AS source_board,
             BTRIM(COALESCE(x.source_id, '')) AS source_id,
             NULLIF(BTRIM(x.title), '') AS title,
-            NULLIF(BTRIM(x.company), '') AS company,
+            normalize_company_name(x.company) AS company,
             NULLIF(BTRIM(x.location), '') AS location,
             NULLIF(x.description, '') AS description,
             NULLIF(BTRIM(x.url), '') AS url,
@@ -795,6 +1152,13 @@ BEGIN
             NULLIF(BTRIM(x.raw_seniority), '') AS raw_seniority,
             x.experience_required,
             NULLIF(BTRIM(x.department), '') AS department,
+            -- Feed amounts may arrive as numbers, numeric strings, "" or null: only positive numbers are kept.
+            CASE WHEN x.salary_min #>> '{}' ~ '^\s*\d+(\.\d+)?\s*$'
+                 THEN NULLIF((x.salary_min #>> '{}')::NUMERIC, 0) END AS salary_raw_min,
+            CASE WHEN x.salary_max #>> '{}' ~ '^\s*\d+(\.\d+)?\s*$'
+                 THEN NULLIF((x.salary_max #>> '{}')::NUMERIC, 0) END AS salary_raw_max,
+            NULLIF(BTRIM(x.salary_currency), '') AS salary_raw_currency,
+            NULLIF(BTRIM(x.salary_period), '') AS salary_raw_period,
             COALESCE(
                 NULLIF(derive_job_work_mode(NULL, NULL, NULLIF(BTRIM(x.work_mode), '')), 'Non specificato'),
                 'Non specificato'
@@ -815,7 +1179,11 @@ BEGIN
             raw_seniority TEXT,
             experience_required BOOLEAN,
             work_mode TEXT,
-            department TEXT
+            department TEXT,
+            salary_min JSONB,
+            salary_max JSONB,
+            salary_currency TEXT,
+            salary_period TEXT
         )
         WHERE BTRIM(COALESCE(x.source, '')) <> ''
           AND BTRIM(COALESCE(x.source_id, '')) <> ''
@@ -847,7 +1215,11 @@ BEGIN
             raw_seniority,
             experience_required,
             work_mode,
-            department
+            department,
+            salary_raw_min,
+            salary_raw_max,
+            salary_raw_currency,
+            salary_raw_period
         )
         SELECT
             d.source,
@@ -867,7 +1239,11 @@ BEGIN
             d.raw_seniority,
             d.experience_required,
             d.explicit_work_mode,
-            d.department
+            d.department,
+            d.salary_raw_min,
+            d.salary_raw_max,
+            d.salary_raw_currency,
+            d.salary_raw_period
         FROM deduped d
         ON CONFLICT (source, source_id) DO UPDATE SET
             source_board = CASE WHEN EXCLUDED.source_board <> '' THEN EXCLUDED.source_board ELSE job_listings.source_board END,
@@ -885,6 +1261,11 @@ BEGIN
             raw_seniority = COALESCE(EXCLUDED.raw_seniority, job_listings.raw_seniority),
             experience_required = COALESCE(EXCLUDED.experience_required, job_listings.experience_required),
             department = COALESCE(EXCLUDED.department, job_listings.department),
+            -- Structured salary is a single unit: a delivery that carries amounts replaces it.
+            salary_raw_min = CASE WHEN COALESCE(EXCLUDED.salary_raw_min, EXCLUDED.salary_raw_max) IS NOT NULL THEN EXCLUDED.salary_raw_min ELSE job_listings.salary_raw_min END,
+            salary_raw_max = CASE WHEN COALESCE(EXCLUDED.salary_raw_min, EXCLUDED.salary_raw_max) IS NOT NULL THEN EXCLUDED.salary_raw_max ELSE job_listings.salary_raw_max END,
+            salary_raw_currency = CASE WHEN COALESCE(EXCLUDED.salary_raw_min, EXCLUDED.salary_raw_max) IS NOT NULL THEN EXCLUDED.salary_raw_currency ELSE job_listings.salary_raw_currency END,
+            salary_raw_period = CASE WHEN COALESCE(EXCLUDED.salary_raw_min, EXCLUDED.salary_raw_max) IS NOT NULL THEN EXCLUDED.salary_raw_period ELSE job_listings.salary_raw_period END,
             work_mode = CASE
                 WHEN EXCLUDED.work_mode <> 'Non specificato' THEN EXCLUDED.work_mode
                 ELSE derive_job_work_mode(
@@ -912,6 +1293,10 @@ BEGIN
             OR COALESCE(EXCLUDED.raw_seniority, job_listings.raw_seniority) IS DISTINCT FROM job_listings.raw_seniority
             OR COALESCE(EXCLUDED.experience_required, job_listings.experience_required) IS DISTINCT FROM job_listings.experience_required
             OR COALESCE(EXCLUDED.department, job_listings.department) IS DISTINCT FROM job_listings.department
+            OR (COALESCE(EXCLUDED.salary_raw_min, EXCLUDED.salary_raw_max) IS NOT NULL
+                AND (EXCLUDED.salary_raw_min, EXCLUDED.salary_raw_max, EXCLUDED.salary_raw_currency, EXCLUDED.salary_raw_period)
+                    IS DISTINCT FROM
+                    (job_listings.salary_raw_min, job_listings.salary_raw_max, job_listings.salary_raw_currency, job_listings.salary_raw_period))
             OR (CASE
                 WHEN EXCLUDED.work_mode <> 'Non specificato' THEN EXCLUDED.work_mode
                 ELSE derive_job_work_mode(
@@ -1289,6 +1674,10 @@ BEGIN
                 ELSE NULL
             END,
             'work_mode', j->>'workplaceType',
+            'salary_min', j->'salaryRange'->'min',
+            'salary_max', j->'salaryRange'->'max',
+            'salary_currency', j->'salaryRange'->>'currency',
+            'salary_period', j->'salaryRange'->>'interval',
             'department', COALESCE(
                 NULLIF(BTRIM(j->'categories'->>'department'), ''),
                 NULLIF(BTRIM(j->'categories'->>'team'), '')
@@ -1517,7 +1906,153 @@ VALUES
     ('AI / LLM', 'AI & ML', '(^|[^[:alnum:]_])(llm|llms|generative ai|genai|machine learning|pytorch|tensorflow|langchain)([^[:alnum:]_]|$)', '\mll\.?b\.?\s*(,|/|and|or)?\s*ll\.?m\.?\M|\mll\.?m\.?\s+(degree|in\s+law)|master of laws', FALSE, TRUE),
     ('Salesforce', 'Enterprise', '(^|[^[:alnum:]_])salesforce([^[:alnum:]_]|$)', '\m(customers|clients|brands|companies|organizations)\s*,?\s+(such as|including|like)\s+[^.;]{0,100}|[^.;]{0,100}\m(rely|relies|trust|trusts)\s+on\M', FALSE, TRUE),
     ('Cisco',         'Networking',    '(^|[^[:alnum:]_])cisco([^[:alnum:]_]|$)',                                NULL,                  FALSE, TRUE),
-    ('SAP',           'Enterprise',    '(^|[^[:alnum:]_])sap([^[:alnum:]_]|$)',                                  '\msap(''|’)?s\s+([[:alpha:]]+\s+){0,3}(investment|investor|acquisition|backing)',                  FALSE, TRUE)
+    ('SAP',           'Enterprise',    '(^|[^[:alnum:]_])sap([^[:alnum:]_]|$)',                                  '\msap(''|’)?s\s+([[:alpha:]]+\s+){0,3}(investment|investor|acquisition|backing)',                  FALSE, TRUE),
+    -- Issue #7: expansion chosen from live-corpus counts; each entry has a positive and a negative
+    -- phrase in tests/verify_salary_tech.sh.
+    ('Elixir', 'Language', '(^|[^[:alnum:]_])(Elixir)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('Haskell', 'Language', '(^|[^[:alnum:]_])(haskell)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Dart', 'Language', '(^|[^[:alnum:]_])(Dart)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('Objective-C', 'Language', '(^|[^[:alnum:]_])(objective-c)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('MATLAB', 'Language', '(^|[^[:alnum:]_])(matlab)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('VBA', 'Language', '(^|[^[:alnum:]_])(VBA)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('Solidity', 'Language', '(^|[^[:alnum:]_])(solidity)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Clojure', 'Language', '(^|[^[:alnum:]_])(clojure)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Lua', 'Language', '(^|[^[:alnum:]_])(Lua)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('Perl', 'Language', '(^|[^[:alnum:]_])(Perl)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('R', 'Language', '(^|[^[:alnum:]_])(RStudio|R(?= programming| language)|R/Python|Python/R|R (?:and|or) Python|Python (?:and|or) R)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('Next.js', 'Framework', '(^|[^[:alnum:]_])(next\.js|nextjs)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Svelte', 'Framework', '(^|[^[:alnum:]_])(svelte(?:kit)?)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Express.js', 'Framework', '(^|[^[:alnum:]_])(express\.js|expressjs)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('NestJS', 'Framework', '(^|[^[:alnum:]_])(nestjs|nest\.js)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Flask', 'Framework', '(^|[^[:alnum:]_])(flask)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Laravel', 'Framework', '(^|[^[:alnum:]_])(laravel)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Symfony', 'Framework', '(^|[^[:alnum:]_])(symfony)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Hibernate', 'Framework', '(^|[^[:alnum:]_])(Hibernate)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('Flutter', 'Framework', '(^|[^[:alnum:]_])(flutter)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('React Native', 'Framework', '(^|[^[:alnum:]_])(react native)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Tailwind CSS', 'Framework', '(^|[^[:alnum:]_])(Tailwind(?: ?CSS)?)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('Redux', 'Framework', '(^|[^[:alnum:]_])(redux)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('jQuery', 'Framework', '(^|[^[:alnum:]_])(jquery)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('WordPress', 'Framework', '(^|[^[:alnum:]_])(wordpress)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('HTML', 'Framework', '(^|[^[:alnum:]_])(HTML5?)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('CSS', 'Framework', '(^|[^[:alnum:]_])(CSS3?)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('Vite', 'Framework', '(^|[^[:alnum:]_])(Vite)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('Webpack', 'Framework', '(^|[^[:alnum:]_])(webpack)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('iOS', 'Framework', '(^|[^[:alnum:]_])(iOS)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('Android', 'Framework', '(^|[^[:alnum:]_])(android)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('BigQuery', 'Data & DB', '(^|[^[:alnum:]_])(bigquery|big query)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Databricks', 'Data & DB', '(^|[^[:alnum:]_])(databricks)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Airflow', 'Data & DB', '(^|[^[:alnum:]_])(airflow)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Redshift', 'Data & DB', '(^|[^[:alnum:]_])(redshift)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('ClickHouse', 'Data & DB', '(^|[^[:alnum:]_])(clickhouse)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Flink', 'Data & DB', '(^|[^[:alnum:]_])(flink)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Hadoop', 'Data & DB', '(^|[^[:alnum:]_])(hadoop)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Trino / Presto', 'Data & DB', '(^|[^[:alnum:]_])(Trino|Presto(?:DB|SQL)?)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('Cassandra', 'Data & DB', '(^|[^[:alnum:]_])(Cassandra)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('DynamoDB', 'Data & DB', '(^|[^[:alnum:]_])(dynamodb)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('SQL Server', 'Data & DB', '(^|[^[:alnum:]_])(sql server|mssql|t-sql)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Oracle Database', 'Data & DB', '(^|[^[:alnum:]_])(oracle (?:database|db|sql)|pl/sql)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('SQLite', 'Data & DB', '(^|[^[:alnum:]_])(sqlite)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Firebase', 'Data & DB', '(^|[^[:alnum:]_])(firebase)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Supabase', 'Data & DB', '(^|[^[:alnum:]_])(supabase)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Fivetran', 'Data & DB', '(^|[^[:alnum:]_])(fivetran)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Pandas', 'Data & DB', '(^|[^[:alnum:]_])(pandas)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('NumPy', 'Data & DB', '(^|[^[:alnum:]_])(numpy)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Tableau', 'Data & DB', '(^|[^[:alnum:]_])(Tableau)([^[:alnum:]_]|$)', 'tableaux? de bord', TRUE, TRUE),
+    ('Power BI', 'Data & DB', '(^|[^[:alnum:]_])(power ?bi)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Looker', 'Data & DB', '(^|[^[:alnum:]_])(Looker(?: Studio)?)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('Excel', 'Data & DB', '(^|[^[:alnum:]_])(Excel)([^[:alnum:]_]|$)', '\mexcel(s|led|ling)?\s+(at|in|as|when|under)\M', TRUE, TRUE),
+    ('Google Analytics', 'Data & DB', '(^|[^[:alnum:]_])(google analytics|GA4)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Vector databases', 'Data & DB', '(^|[^[:alnum:]_])(pgvector|pinecone|weaviate|qdrant|milvus|chroma ?db|vector (?:database|db|store)s?)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Jenkins', 'DevOps & Tools', '(^|[^[:alnum:]_])(jenkins)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('GitHub Actions', 'DevOps & Tools', '(^|[^[:alnum:]_])(github actions)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('GitLab CI/CD', 'DevOps & Tools', '(^|[^[:alnum:]_])(gitlab[ -]ci(?:/cd)?|gitlab pipelines?)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Argo CD', 'DevOps & Tools', '(^|[^[:alnum:]_])(argo ?cd|argo workflows)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Pulumi', 'Cloud & Infra', '(^|[^[:alnum:]_])(pulumi)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('CloudFormation', 'Cloud & Infra', '(^|[^[:alnum:]_])(cloudformation)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Puppet', 'Cloud & Infra', '(^|[^[:alnum:]_])(Puppet)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('OpenShift', 'Cloud & Infra', '(^|[^[:alnum:]_])(openshift)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Nginx', 'Cloud & Infra', '(^|[^[:alnum:]_])(nginx)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Istio', 'Cloud & Infra', '(^|[^[:alnum:]_])(istio)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Cloudflare', 'Cloud & Infra', '(^|[^[:alnum:]_])(cloudflare)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Vercel', 'Cloud & Infra', '(^|[^[:alnum:]_])(vercel)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('VMware', 'Cloud & Infra', '(^|[^[:alnum:]_])(vmware|vsphere)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Active Directory', 'Cloud & Infra', '(^|[^[:alnum:]_])(active directory|entra id|azure ad)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('HashiCorp Vault', 'Cloud & Infra', '(^|[^[:alnum:]_])(hashicorp vault|vault by hashicorp)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Datadog', 'Observability', '(^|[^[:alnum:]_])(datadog)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Splunk', 'Observability', '(^|[^[:alnum:]_])(splunk)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('New Relic', 'Observability', '(^|[^[:alnum:]_])(new relic)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('OpenTelemetry', 'Observability', '(^|[^[:alnum:]_])(opentelemetry|otel)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('ELK / Kibana', 'Observability', '(^|[^[:alnum:]_])(kibana|logstash|elk stack|elastic stack)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Selenium', 'Testing', '(^|[^[:alnum:]_])(selenium)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Cypress', 'Testing', '(^|[^[:alnum:]_])(Cypress)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('Playwright', 'Testing', '(^|[^[:alnum:]_])(playwright)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Jest', 'Testing', '(^|[^[:alnum:]_])(Jest)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('JUnit', 'Testing', '(^|[^[:alnum:]_])(junit)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('pytest', 'Testing', '(^|[^[:alnum:]_])(pytest)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Postman', 'Testing', '(^|[^[:alnum:]_])(Postman)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('Jira', 'Productivity & Design', '(^|[^[:alnum:]_])(jira)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Confluence', 'Productivity & Design', '(^|[^[:alnum:]_])(Confluence)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('Figma', 'Productivity & Design', '(^|[^[:alnum:]_])(figma)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Slack', 'Productivity & Design', '(^|[^[:alnum:]_])(Slack)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('Notion', 'Productivity & Design', '(^|[^[:alnum:]_])(Notion)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('Miro', 'Productivity & Design', '(^|[^[:alnum:]_])(miro)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Asana', 'Productivity & Design', '(^|[^[:alnum:]_])(Asana)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('Airtable', 'Productivity & Design', '(^|[^[:alnum:]_])(airtable)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Zapier', 'Productivity & Design', '(^|[^[:alnum:]_])(zapier)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Workato', 'Productivity & Design', '(^|[^[:alnum:]_])(workato)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Adobe Creative Cloud', 'Productivity & Design', '(^|[^[:alnum:]_])(photoshop|indesign|after effects|premiere pro|lightroom|adobe illustrator|adobe creative(?: cloud| suite)?)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Microsoft 365', 'Productivity & Design', '(^|[^[:alnum:]_])(ms office|microsoft office|microsoft 365|office 365|m365)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Google Workspace', 'Productivity & Design', '(^|[^[:alnum:]_])(google workspace|g ?suite)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Zoom', 'Productivity & Design', '(^|[^[:alnum:]_])(Zoom)([^[:alnum:]_]|$)', '\mzoom\s+(in|out)\M', TRUE, TRUE),
+    ('DocuSign', 'Productivity & Design', '(^|[^[:alnum:]_])(docusign)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('HubSpot', 'Enterprise', '(^|[^[:alnum:]_])(hubspot)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Workday', 'Enterprise', '(^|[^[:alnum:]_])(Workday)([^[:alnum:]_]|$)', '\mworkday\s+(schedule|hours|routine|morning|afternoon)\M', TRUE, TRUE),
+    ('Zendesk', 'Enterprise', '(^|[^[:alnum:]_])(zendesk)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('NetSuite', 'Enterprise', '(^|[^[:alnum:]_])(netsuite)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Marketo', 'Enterprise', '(^|[^[:alnum:]_])(marketo)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('ServiceNow', 'Enterprise', '(^|[^[:alnum:]_])(servicenow)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Gainsight', 'Enterprise', '(^|[^[:alnum:]_])(gainsight)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Gong', 'Enterprise', '(^|[^[:alnum:]_])(Gong)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('Clari', 'Enterprise', '(^|[^[:alnum:]_])(Clari)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('Salesloft', 'Enterprise', '(^|[^[:alnum:]_])(salesloft)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Outreach.io', 'Enterprise', '(^|[^[:alnum:]_])(outreach\.io)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('LinkedIn Sales Navigator', 'Enterprise', '(^|[^[:alnum:]_])(sales navigator)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Intercom', 'Enterprise', '(^|[^[:alnum:]_])(Intercom)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('Shopify', 'Enterprise', '(^|[^[:alnum:]_])(shopify)([^[:alnum:]_]|$)', '\m(customers|clients|brands|companies|organizations)\s*,?\s+(such as|including|like)\s+[^.;]{0,100}|[^.;]{0,100}\m(rely|relies|trust|trusts)\s+on\M', FALSE, TRUE),
+    ('Stripe', 'Enterprise', '(^|[^[:alnum:]_])(Stripe)([^[:alnum:]_]|$)', '\m(customers|clients|brands|companies|organizations)\s*,?\s+(such as|including|like)\s+[^.;]{0,100}|[^.;]{0,100}\m(rely|relies|trust|trusts)\s+on\M', TRUE, TRUE),
+    ('PyTorch', 'AI & ML', '(^|[^[:alnum:]_])(pytorch)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('TensorFlow', 'AI & ML', '(^|[^[:alnum:]_])(tensorflow)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('LangChain', 'AI & ML', '(^|[^[:alnum:]_])(langchain|langgraph)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Hugging Face', 'AI & ML', '(^|[^[:alnum:]_])(hugging ?face)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('OpenAI / ChatGPT', 'AI & ML', '(^|[^[:alnum:]_])(openai|chatgpt|gpt-?[345](?:\.\d)?o?)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Claude', 'AI & ML', '(^|[^[:alnum:]_])(Claude(?: Code)?)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('Gemini', 'AI & ML', '(^|[^[:alnum:]_])(Gemini)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('Cursor', 'AI & ML', '(^|[^[:alnum:]_])(Cursor)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('GitHub Copilot', 'AI & ML', '(^|[^[:alnum:]_])(copilot)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('RAG', 'AI & ML', '(^|[^[:alnum:]_])(RAG|retrieval[- ]augmented generation)([^[:alnum:]_]|$)', '\mrag\s+(status|rating|report)', TRUE, TRUE),
+    ('MCP', 'AI & ML', '(^|[^[:alnum:]_])(MCP|model context protocol)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('MLflow', 'AI & ML', '(^|[^[:alnum:]_])(mlflow)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Kubeflow', 'AI & ML', '(^|[^[:alnum:]_])(kubeflow)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Vertex AI', 'AI & ML', '(^|[^[:alnum:]_])(vertex ai)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('SageMaker', 'AI & ML', '(^|[^[:alnum:]_])(sagemaker)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('scikit-learn', 'AI & ML', '(^|[^[:alnum:]_])(scikit-learn|sklearn|scikit)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Keras', 'AI & ML', '(^|[^[:alnum:]_])(keras)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('CUDA', 'AI & ML', '(^|[^[:alnum:]_])(cuda)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('OpenCV', 'AI & ML', '(^|[^[:alnum:]_])(opencv)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('REST APIs', 'API', '(^|[^[:alnum:]_])(RESTful|REST)([^[:alnum:]_]|$)', '\mrest\s+(of|and|assured|easy|days?)\M', TRUE, TRUE),
+    ('gRPC', 'API', '(^|[^[:alnum:]_])(grpc)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('OAuth / OIDC', 'API', '(^|[^[:alnum:]_])(oauth2?|openid connect|oidc)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('WebSockets', 'API', '(^|[^[:alnum:]_])(websockets?)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Protobuf', 'API', '(^|[^[:alnum:]_])(protobuf|protocol buffers)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('SIEM', 'Security', '(^|[^[:alnum:]_])(SIEM)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('Okta', 'Security', '(^|[^[:alnum:]_])(okta)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('CrowdStrike', 'Security', '(^|[^[:alnum:]_])(crowdstrike)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('Wireshark', 'Security', '(^|[^[:alnum:]_])(wireshark)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('AutoCAD', 'Engineering & CAD', '(^|[^[:alnum:]_])(autocad)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('SolidWorks', 'Engineering & CAD', '(^|[^[:alnum:]_])(solidworks)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
+    ('PLC', 'Engineering & CAD', '(^|[^[:alnum:]_])(PLC|SPS-Programmierung|Siemens S7)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
+    ('ROS', 'Engineering & CAD', '(^|[^[:alnum:]_])(ROS2?)([^[:alnum:]_]|$)', NULL, TRUE, TRUE)
 ON CONFLICT (tech_name) DO UPDATE SET
     category = EXCLUDED.category,
     match_regex = EXCLUDED.match_regex,
@@ -1653,7 +2188,7 @@ FOR EACH STATEMENT
 EXECUTE FUNCTION trg_tech_dictionary_resync();
 
 -- 9. Analytical views (all WITH (security_invoker = true), no redundant job_listings self-joins).
-DROP VIEW IF EXISTS v_source_health, v_job_listings_table, v_job_technologies, v_job_locations, v_job_listings_enriched;
+DROP VIEW IF EXISTS v_tech_candidates, v_source_health, v_job_listings_table, v_job_technologies, v_job_locations, v_job_listings_enriched;
 
 CREATE VIEW v_job_listings_enriched
 WITH (security_invoker = true) AS
@@ -1679,6 +2214,15 @@ SELECT
     j.min_years_experience,
     j.seniority,
     j.seniority_source,
+    j.salary_min,
+    j.salary_max,
+    j.salary_currency,
+    j.salary_period,
+    j.salary_min_eur_year,
+    j.salary_max_eur_year,
+    j.salary_source,
+    (j.salary_min_eur_year + j.salary_max_eur_year) / 2 AS salary_mid_eur_year,
+    salary_band_label(j.salary_min_eur_year, j.salary_max_eur_year) AS salary_band,
     j.search_tsv
 FROM job_listings j;
 
@@ -1697,6 +2241,8 @@ WITH raw_tokens AS (
         j.first_seen,
         j.published_at,
         j.search_tsv,
+        (j.salary_min_eur_year + j.salary_max_eur_year) / 2 AS salary_mid_eur_year,
+        salary_band_label(j.salary_min_eur_year, j.salary_max_eur_year) AS salary_band,
         CASE
             WHEN COALESCE(NULLIF(BTRIM(j.location), ''), '') = '' THEN 'Non specificata'
             ELSE BTRIM(token)
@@ -1719,6 +2265,8 @@ SELECT
     first_seen,
     published_at,
     search_tsv,
+    salary_mid_eur_year,
+    salary_band,
     location_token,
     derive_job_country_or_area(source, location_token) AS country_or_area
 FROM raw_tokens;
@@ -1738,6 +2286,8 @@ SELECT
     j.first_seen,
     j.published_at,
     j.search_tsv,
+    (j.salary_min_eur_year + j.salary_max_eur_year) / 2 AS salary_mid_eur_year,
+    salary_band_label(j.salary_min_eur_year, j.salary_max_eur_year) AS salary_band,
     jt.tech_name,
     td.category
 FROM job_technologies jt
@@ -1773,6 +2323,20 @@ SELECT
     j.country_or_area,
     j.location,
     COALESCE(string_agg(td.tech_name, ', ' ORDER BY td.tech_name), '') AS technologies,
+    CASE
+        WHEN j.salary_source IS NULL THEN ''
+        WHEN j.salary_min_eur_year = j.salary_max_eur_year THEN to_char(j.salary_min_eur_year, 'FM999,999,999')
+        ELSE to_char(j.salary_min_eur_year, 'FM999,999,999') || ' - ' || to_char(j.salary_max_eur_year, 'FM999,999,999')
+    END AS salary_eur_year,
+    CASE
+        WHEN j.salary_source IS NULL THEN ''
+        ELSE j.salary_currency || ' ' || trim_scale(j.salary_min)::TEXT
+             || CASE WHEN j.salary_max <> j.salary_min THEN ' - ' || trim_scale(j.salary_max)::TEXT ELSE '' END
+             || ' / ' || j.salary_period
+    END AS salary_original,
+    j.salary_source,
+    (j.salary_min_eur_year + j.salary_max_eur_year) / 2 AS salary_mid_eur_year,
+    salary_band_label(j.salary_min_eur_year, j.salary_max_eur_year) AS salary_band,
     j.first_seen,
     j.published_at,
     j.last_seen,
@@ -1839,14 +2403,41 @@ GROUP BY
     s.last_checkpoint, s.last_run_at, s.last_success_at, s.last_status, s.last_count,
     s.total_runs, s.http_304_hits, s.consecutive_failures, s.last_error_at, s.last_error;
 
+-- Technology discovery: skill-list terms that tech_dictionary does not match yet, in >= 3 active
+-- listings. Promote one with an INSERT INTO tech_dictionary (the resync trigger tags the listings).
+CREATE VIEW v_tech_candidates
+WITH (security_invoker = true) AS
+WITH terms AS (
+    SELECT
+        t.term,
+        COUNT(*)::BIGINT AS listing_count,
+        COUNT(DISTINCT COALESCE(NULLIF(j.company, ''), 'Non specificata'))::BIGINT AS company_count,
+        MIN(j.title) AS example_title
+    FROM job_listings j
+    CROSS JOIN LATERAL unnest(j.skill_terms) AS t(term)
+    WHERE j.removed IS FALSE
+    GROUP BY t.term
+    HAVING COUNT(*) >= 3
+)
+SELECT terms.term, terms.listing_count, terms.company_count, terms.example_title
+FROM terms
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM tech_dictionary td
+    WHERE td.enabled IS TRUE
+      AND CASE WHEN td.case_sensitive THEN terms.term ~ td.match_regex ELSE terms.term ~* td.match_regex END
+);
+
 -- 10. Read-only privileges for Grafana reader.
 GRANT SELECT ON job_listings TO grafana_reader;
 GRANT SELECT ON ingestion_checkpoints TO grafana_reader;
 GRANT SELECT ON ingestion_sources TO grafana_reader;
 GRANT SELECT ON tech_dictionary TO grafana_reader;
+GRANT SELECT ON currency_rates TO grafana_reader;
 GRANT SELECT ON job_technologies TO grafana_reader;
 GRANT SELECT ON v_job_listings_enriched TO grafana_reader;
 GRANT SELECT ON v_job_locations TO grafana_reader;
 GRANT SELECT ON v_job_technologies TO grafana_reader;
 GRANT SELECT ON v_job_listings_table TO grafana_reader;
 GRANT SELECT ON v_source_health TO grafana_reader;
+GRANT SELECT ON v_tech_candidates TO grafana_reader;
