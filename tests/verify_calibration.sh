@@ -361,6 +361,14 @@ for name in ("work_mode", "seniority_source"):
     if v["type"] != "query" or not v.get("multi") or not v.get("includeAll"):
         sys.exit(f"{name} must be a multi-value query variable with All")
 
+# Fixed colours must be Grafana palette names (or hex): an unknown name crashes the panel render.
+GRAFANA_COLORS = {f"{shade}{hue}" for hue in ("red", "orange", "yellow", "green", "blue", "purple")
+                  for shade in ("", "super-light-", "light-", "semi-dark-", "dark-")} | {"teal", "text", "transparent"}
+for p in dash["panels"]:
+    for color in re.findall(r'"fixedColor":\s*"([^"]+)"', json.dumps(p.get("fieldConfig", {}))):
+        if color not in GRAFANA_COLORS and not color.startswith("#"):
+            sys.exit(f"Panel {p['id']} ({p['title']}) uses unsupported colour {color!r}")
+
 # 4b. Panel queries: every listing panel honours every filter; search uses the GIN-indexed tsvector.
 panels = {p["id"]: p for p in dash["panels"]}
 unfiltered = {100, 15}

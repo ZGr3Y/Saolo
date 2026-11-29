@@ -1331,7 +1331,7 @@
       "fieldConfig": {
         "defaults": {
           "color": {
-            "fixedColor": "amber",
+            "fixedColor": "yellow",
             "mode": "fixed"
           },
           "custom": {
