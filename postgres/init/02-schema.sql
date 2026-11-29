@@ -1,6 +1,18 @@
--- Idempotent schema setup & analytical views for Job Market Analytics demo.
--- Safe to run on both an empty database and an existing jobs_data volume.
+-- Idempotent schema setup, Compute-on-Write pipeline, source registry & analytical views
+-- for Job Market Analytics. Safe to run on both an empty database and an existing jobs_data volume.
 
+-- 1. Enforce read-only session defaults and timeouts on the dashboard role (idempotent for existing volumes).
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'grafana_reader') THEN
+        EXECUTE 'ALTER ROLE grafana_reader SET default_transaction_read_only = on';
+        EXECUTE 'ALTER ROLE grafana_reader SET statement_timeout = ''10s''';
+        EXECUTE 'ALTER ROLE grafana_reader SET idle_in_transaction_session_timeout = ''30s''';
+    END IF;
+END
+$$;
+
+-- 2. Base listings table & additive canonical columns.
 CREATE TABLE IF NOT EXISTS job_listings (
     source TEXT NOT NULL,
     source_id TEXT NOT NULL,
@@ -9,24 +21,47 @@ CREATE TABLE IF NOT EXISTS job_listings (
     location TEXT,
     description TEXT,
     url TEXT,
-    removed BOOLEAN DEFAULT FALSE,
+    removed BOOLEAN NOT NULL DEFAULT FALSE,
     first_seen TIMESTAMPTZ DEFAULT NOW(),
     PRIMARY KEY (source, source_id)
 );
 
--- Additive columns for freshness, out-of-order protection, and removal tracking.
 ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ DEFAULT NOW();
 ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS source_updated_at TIMESTAMPTZ;
 ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS removed_at TIMESTAMPTZ;
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS source_board TEXT NOT NULL DEFAULT '';
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS published_at TIMESTAMPTZ;
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS last_checked_at TIMESTAMPTZ;
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS raw_seniority TEXT;
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS experience_required BOOLEAN;
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS work_mode TEXT NOT NULL DEFAULT 'Non specificato';
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS country_or_area TEXT NOT NULL DEFAULT 'Non specificata';
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS min_years_experience SMALLINT;
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS seniority TEXT NOT NULL DEFAULT 'Non specificato';
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS seniority_source TEXT NOT NULL DEFAULT 'unclassified';
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS search_tsv TSVECTOR;
 
-CREATE INDEX IF NOT EXISTS idx_job_listings_active_first_seen
-    ON job_listings (removed, first_seen DESC);
+-- Normalize legacy NULL removed/removed_at/board/whitespace before enforcing CHECK constraints.
+UPDATE job_listings
+SET removed = FALSE
+WHERE removed IS NULL;
 
-CREATE INDEX IF NOT EXISTS idx_job_listings_source_removed
-    ON job_listings (source, removed);
+ALTER TABLE job_listings ALTER COLUMN removed SET DEFAULT FALSE;
+ALTER TABLE job_listings ALTER COLUMN removed SET NOT NULL;
 
--- Clean up whitespace artifacts (e.g., leading space in JobStream URLs, trailing spaces in titles)
--- while preserving first_seen and primary keys.
+UPDATE job_listings
+SET removed_at = COALESCE(last_seen, first_seen, NOW())
+WHERE removed IS TRUE AND removed_at IS NULL;
+
+UPDATE job_listings
+SET removed_at = NULL
+WHERE removed IS FALSE AND removed_at IS NOT NULL;
+
+UPDATE job_listings
+SET source_board = 'gitlab'
+WHERE source = 'greenhouse' AND source_board = '';
+
 UPDATE job_listings
 SET
     title = BTRIM(title),
@@ -40,7 +75,80 @@ WHERE title IS DISTINCT FROM BTRIM(title)
    OR url IS DISTINCT FROM BTRIM(url)
    OR last_seen IS NULL;
 
--- Persistent ingestion checkpoints per source.
+-- Relational CHECK constraints (added idempotently).
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_job_listings_source_nonempty') THEN
+        ALTER TABLE job_listings
+            ADD CONSTRAINT chk_job_listings_source_nonempty CHECK (BTRIM(source) <> '');
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_job_listings_source_id_nonempty') THEN
+        ALTER TABLE job_listings
+            ADD CONSTRAINT chk_job_listings_source_id_nonempty CHECK (BTRIM(source_id) <> '');
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_job_listings_work_mode') THEN
+        ALTER TABLE job_listings
+            ADD CONSTRAINT chk_job_listings_work_mode
+            CHECK (work_mode IN ('Remote', 'Hybrid', 'Onsite', 'Non specificato'));
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_job_listings_seniority') THEN
+        ALTER TABLE job_listings
+            ADD CONSTRAINT chk_job_listings_seniority
+            CHECK (seniority IN (
+                'Junior / Entry',
+                'Mid / Intermediate',
+                'Senior',
+                'Staff / Principal / Lead',
+                'Manager / Director / Exec',
+                'Non specificato'
+            ));
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_job_listings_seniority_source') THEN
+        ALTER TABLE job_listings
+            ADD CONSTRAINT chk_job_listings_seniority_source
+            CHECK (seniority_source IN ('api_native', 'title_rule', 'years_regex', 'unclassified'));
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_job_listings_min_years') THEN
+        ALTER TABLE job_listings
+            ADD CONSTRAINT chk_job_listings_min_years
+            CHECK (min_years_experience IS NULL OR (min_years_experience BETWEEN 0 AND 30));
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'chk_job_listings_removed_consistency'
+          AND pg_get_constraintdef(oid) NOT LIKE '%removed = (removed_at IS NOT NULL)%'
+    ) THEN
+        ALTER TABLE job_listings DROP CONSTRAINT chk_job_listings_removed_consistency;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_job_listings_removed_consistency') THEN
+        ALTER TABLE job_listings
+            ADD CONSTRAINT chk_job_listings_removed_consistency
+            CHECK (removed = (removed_at IS NOT NULL));
+    END IF;
+END
+$$;
+
+CREATE INDEX IF NOT EXISTS idx_job_listings_active_first_seen
+    ON job_listings (removed, first_seen DESC);
+
+CREATE INDEX IF NOT EXISTS idx_job_listings_source_removed
+    ON job_listings (source, removed);
+
+CREATE INDEX IF NOT EXISTS idx_job_listings_source_board_removed
+    ON job_listings (source, source_board, removed);
+
+CREATE INDEX IF NOT EXISTS idx_job_listings_search_tsv
+    ON job_listings USING GIN (search_tsv);
+
+CREATE INDEX IF NOT EXISTS idx_job_listings_expires_at
+    ON job_listings (expires_at)
+    WHERE removed IS FALSE AND expires_at IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_job_listings_last_checked
+    ON job_listings (source, last_checked_at NULLS FIRST)
+    WHERE removed IS FALSE;
+
+-- 3. Legacy checkpoint table retained for compatibility while legacy workflow transitions out.
 CREATE TABLE IF NOT EXISTS ingestion_checkpoints (
     source TEXT PRIMARY KEY,
     last_checkpoint TIMESTAMPTZ NOT NULL,
@@ -61,13 +169,85 @@ VALUES (
 )
 ON CONFLICT (source) DO NOTHING;
 
--- HTML cleanup helper: Greenhouse descriptions arrive with HTML tags and encoded entities (&lt;p&gt;, &quot;, etc.).
+-- 4. Central source registry and observability table.
+CREATE TABLE IF NOT EXISTS ingestion_sources (
+    source_key TEXT PRIMARY KEY,
+    connector TEXT NOT NULL,
+    board_token TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL,
+    attribution_text TEXT NOT NULL,
+    endpoint_url TEXT NOT NULL,
+    poll_interval_minutes INTEGER NOT NULL,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    etag TEXT,
+    last_modified TEXT,
+    last_checkpoint TIMESTAMPTZ,
+    last_run_at TIMESTAMPTZ,
+    last_success_at TIMESTAMPTZ,
+    last_status TEXT NOT NULL DEFAULT 'pending',
+    last_count INTEGER NOT NULL DEFAULT 0,
+    total_runs BIGINT NOT NULL DEFAULT 0,
+    http_304_hits BIGINT NOT NULL DEFAULT 0,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    last_error_at TIMESTAMPTZ,
+    last_error TEXT,
+    CONSTRAINT chk_ingestion_sources_key_nonempty CHECK (BTRIM(source_key) <> ''),
+    CONSTRAINT chk_ingestion_sources_connector_nonempty CHECK (BTRIM(connector) <> ''),
+    CONSTRAINT chk_ingestion_sources_poll_positive CHECK (poll_interval_minutes > 0),
+    CONSTRAINT chk_ingestion_sources_counters_nonneg CHECK (
+        last_count >= 0
+        AND total_runs >= 0
+        AND http_304_hits >= 0
+        AND consecutive_failures >= 0
+    )
+);
+
+INSERT INTO ingestion_sources (
+    source_key, connector, board_token, display_name, attribution_text, endpoint_url, poll_interval_minutes, enabled
+)
+VALUES
+    ('greenhouse:gitlab', 'greenhouse', 'gitlab', 'Greenhouse (GitLab)', 'Greenhouse — GitLab Careers', 'https://boards-api.greenhouse.io/v1/boards/gitlab/jobs?content=true', 30, TRUE),
+    ('greenhouse:adyen',  'greenhouse', 'adyen',  'Greenhouse (Adyen)',  'Greenhouse — Adyen Careers',  'https://boards-api.greenhouse.io/v1/boards/adyen/jobs?content=true',  30, FALSE),
+    ('lever:spotify',     'lever',      'spotify','Lever (Spotify)',     'Lever — Spotify Careers',     'https://api.lever.co/v0/postings/spotify?mode=json',                  30, FALSE),
+    ('jobstream',         'jobstream',  '',       'JobStream (Sweden)',  'Arbetsförmedlingen JobStream', 'https://jobstream.api.jobtechdev.se/v2/stream',                      10, TRUE),
+    ('jobicy',            'jobicy',     '',       'Jobicy (Remote)',     'Jobicy Remote Jobs',          'https://jobicy.com/api/v2/remote-jobs',                               60, FALSE),
+    ('himalayas',         'himalayas',  '',       'Himalayas (Remote)',  'Himalayas Remote Jobs',       'https://himalayas.app/jobs/api',                                      60, FALSE),
+    ('arbeitnow',         'arbeitnow',  '',       'Arbeitnow (EU)',      'Arbeitnow Job Board',         'https://www.arbeitnow.com/api/job-board-api',                         60, FALSE)
+ON CONFLICT (source_key) DO UPDATE SET
+    connector = EXCLUDED.connector,
+    board_token = EXCLUDED.board_token,
+    display_name = EXCLUDED.display_name,
+    attribution_text = EXCLUDED.attribution_text,
+    endpoint_url = EXCLUDED.endpoint_url,
+    poll_interval_minutes = EXCLUDED.poll_interval_minutes;
+
+-- Seed initial checkpoint/run state from legacy ingestion_checkpoints if not yet populated.
+UPDATE ingestion_sources s
+SET
+    last_checkpoint = COALESCE(s.last_checkpoint, c.last_checkpoint),
+    last_run_at = COALESCE(s.last_run_at, c.last_run_at),
+    last_success_at = CASE
+        WHEN s.last_success_at IS NOT NULL THEN s.last_success_at
+        WHEN c.last_status = 'ok' THEN c.last_run_at
+        ELSE NULL
+    END,
+    last_status = CASE WHEN s.last_status = 'pending' THEN c.last_status ELSE s.last_status END,
+    last_count = CASE WHEN s.last_run_at IS NULL THEN GREATEST(c.last_count, 0) ELSE s.last_count END,
+    total_runs = CASE WHEN s.total_runs = 0 AND c.last_status = 'ok' THEN 1 ELSE s.total_runs END
+FROM ingestion_checkpoints c
+WHERE (s.source_key = 'greenhouse:gitlab' AND c.source = 'greenhouse')
+   OR (s.source_key = 'jobstream' AND c.source = 'jobstream');
+
+-- 5. Deterministic text cleanup, geography, work-mode, and seniority cascade functions
+--    (all SECURITY INVOKER with explicit locked search_path).
 CREATE OR REPLACE FUNCTION clean_job_text(raw_text TEXT)
 RETURNS TEXT
 LANGUAGE SQL
 IMMUTABLE
 STRICT
 PARALLEL SAFE
+SECURITY INVOKER
+SET search_path = public, pg_temp
 AS $$
     SELECT BTRIM(
         regexp_replace(
@@ -86,7 +266,521 @@ AS $$
     );
 $$;
 
--- Configurable technology dictionary with explicit boundary delimiters and false-positive guards.
+CREATE OR REPLACE FUNCTION derive_job_work_mode(
+    p_location TEXT,
+    p_title TEXT,
+    p_raw_work_mode TEXT DEFAULT NULL
+)
+RETURNS TEXT
+LANGUAGE plpgsql
+IMMUTABLE
+PARALLEL SAFE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_probe TEXT;
+BEGIN
+    FOREACH v_probe IN ARRAY ARRAY[
+        BTRIM(COALESCE(p_raw_work_mode, '')),
+        COALESCE(p_location, '') || ' ' || COALESCE(p_title, '')
+    ]
+    LOOP
+        IF v_probe = '' THEN
+            CONTINUE;
+        ELSIF v_probe ~* '\mhybrid\M' THEN
+            RETURN 'Hybrid';
+        ELSIF v_probe ~* '\m(remote|work from home|wfh|distributed|anywhere)\M' THEN
+            RETURN 'Remote';
+        ELSIF v_probe ~* '\m(on[- ]?site|in[- ]?office|in[- ]?person)\M' THEN
+            RETURN 'Onsite';
+        END IF;
+    END LOOP;
+
+    RETURN 'Non specificato';
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION derive_job_country_or_area(
+    p_source TEXT,
+    p_location TEXT
+)
+RETURNS TEXT
+LANGUAGE plpgsql
+IMMUTABLE
+PARALLEL SAFE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_first TEXT;
+    v_clean TEXT;
+BEGIN
+    v_first := BTRIM(split_part(BTRIM(COALESCE(p_location, '')), ';', 1));
+
+    -- Strip work-mode prefixes/suffixes so geography stays separate from work_mode.
+    v_clean := BTRIM(regexp_replace(v_first, '^\s*(remote|hybrid|on[- ]?site)\s*[,/\-:]?\s*', '', 'i'));
+    v_clean := BTRIM(regexp_replace(v_clean, '\s*[\(\[]?\s*(remote|hybrid|on[- ]?site)\s*[\)\]]?\s*$', '', 'i'));
+    v_clean := BTRIM(v_clean, ' ,;-/');
+
+    IF v_clean = '' THEN
+        RETURN CASE WHEN p_source = 'jobstream' THEN 'Sweden' ELSE 'Non specificata' END;
+    END IF;
+
+    IF v_clean ~ '^.+,\s*([^,]+)$' THEN
+        v_clean := BTRIM(substring(v_clean FROM '^.+,\s*([^,]+)$'));
+    END IF;
+
+    IF v_clean ~* '^(us|usa|u\.s\.a?\.)$' THEN
+        RETURN 'United States';
+    ELSIF v_clean ~* '^(uk|u\.k\.)$' THEN
+        RETURN 'United Kingdom';
+    ELSIF v_clean ~* '^(worldwide|anywhere|global)$' THEN
+        RETURN 'Worldwide';
+    ELSIF p_source = 'jobstream' THEN
+        RETURN 'Sweden';
+    END IF;
+
+    RETURN v_clean;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION extract_min_years_experience(p_clean_desc TEXT)
+RETURNS SMALLINT
+LANGUAGE plpgsql
+IMMUTABLE
+PARALLEL SAFE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_sanitized TEXT;
+    v_match TEXT[];
+    v_years INTEGER;
+    v_min INTEGER := NULL;
+BEGIN
+    IF p_clean_desc IS NULL OR BTRIM(p_clean_desc) = '' THEN
+        RETURN NULL;
+    END IF;
+
+    -- Strip company age/history, minimum legal age, and contract duration phrases
+    -- without stripping valid candidate experience phrases like "more than 5 years of experience".
+    v_sanitized := regexp_replace(
+        p_clean_desc,
+        '\m(?:founded|established|in business|operating|serving|in operation|company history)\s+(?:for\s+)?(?:over\s+|more than\s+)?\d{1,3}\+?\s+years?\M',
+        ' ',
+        'gi'
+    );
+    v_sanitized := regexp_replace(
+        v_sanitized,
+        '\m(?:at least\s+)?\d{1,3}\+?\s+years?\s+(?:ago|in business|of history|of age|old)\M',
+        ' ',
+        'gi'
+    );
+    v_sanitized := regexp_replace(
+        v_sanitized,
+        '\m\d{1,2}[- ]+years?\s+(?:contract|fixed[- ]?term|program|programme|degree|warranty|lease|vesting)\M',
+        ' ',
+        'gi'
+    );
+
+    -- Explicit no-prior-experience phrases map to 0 years.
+    IF v_sanitized ~* '\m(no prior experience|no experience required|0\s*(?:-|to|–)\s*1\s*years?\s+(?:of\s+)?experience|0\s*years?\s+(?:of\s+)?experience)\M' THEN
+        RETURN 0;
+    END IF;
+
+    FOR v_match IN
+        SELECT regexp_matches(
+            v_sanitized,
+            '(?:^|[^[:alnum:]_])(?:(?:minimum|at least)\s+(?:of\s+)?)?(\d{1,2})\s*(?:\+|(?:-|–|to)\s*\d{1,2})?\s*years?\s+(?:of\s+)?(?:[[:alnum:]_/+&-]+\s+){0,4}experience(?:\M|$)',
+            'gi'
+        )
+    LOOP
+        v_years := v_match[1]::INTEGER;
+        IF v_years BETWEEN 0 AND 30 THEN
+            IF v_min IS NULL OR v_years < v_min THEN
+                v_min := v_years;
+            END IF;
+        END IF;
+    END LOOP;
+
+    RETURN v_min::SMALLINT;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION classify_job_seniority(
+    p_title TEXT,
+    p_clean_desc TEXT,
+    p_raw_seniority TEXT,
+    p_experience_required BOOLEAN
+)
+RETURNS TABLE (
+    seniority TEXT,
+    seniority_source TEXT,
+    min_years_experience SMALLINT
+)
+LANGUAGE plpgsql
+IMMUTABLE
+PARALLEL SAFE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_title TEXT := BTRIM(COALESCE(p_title, ''));
+    v_raw TEXT := LOWER(BTRIM(COALESCE(p_raw_seniority, '')));
+    v_clean_title TEXT;
+    v_years SMALLINT;
+BEGIN
+    v_years := extract_min_years_experience(p_clean_desc);
+    min_years_experience := v_years;
+
+    -- Tier 1: api_native structured metadata (ignore generic placeholders like 'any').
+    IF v_raw <> '' AND v_raw NOT IN ('any', 'all', 'not specified', 'none', 'n/a', 'unknown') THEN
+        IF v_raw ~ '\m(junior|entry|intern|internship|graduate|trainee|apprentice|student|early career)\M' THEN
+            seniority := 'Junior / Entry';
+            seniority_source := 'api_native';
+            RETURN NEXT;
+            RETURN;
+        ELSIF v_raw ~ '\m(manager|director|vp|vice president|exec|executive|head|chief|c-level)\M' THEN
+            seniority := 'Manager / Director / Exec';
+            seniority_source := 'api_native';
+            RETURN NEXT;
+            RETURN;
+        ELSIF v_raw ~ '\m(staff|principal|lead)\M' THEN
+            seniority := 'Staff / Principal / Lead';
+            seniority_source := 'api_native';
+            RETURN NEXT;
+            RETURN;
+        ELSIF v_raw ~ '\m(senior|sr\.?)\M' THEN
+            seniority := 'Senior';
+            seniority_source := 'api_native';
+            RETURN NEXT;
+            RETURN;
+        ELSIF v_raw ~ '\m(mid|mid[- ]?level|intermediate|medior|middle)\M' THEN
+            seniority := 'Mid / Intermediate';
+            seniority_source := 'api_native';
+            RETURN NEXT;
+            RETURN;
+        END IF;
+    END IF;
+
+    IF p_experience_required IS FALSE THEN
+        seniority := 'Junior / Entry';
+        seniority_source := 'api_native';
+        RETURN NEXT;
+        RETURN;
+    END IF;
+
+    -- Tier 2: title_rule (strip known false friends before matching).
+    v_clean_title := regexp_replace(
+        v_title,
+        '\m(associate\s+(?:general\s+)?counsel|associate\s+director|executive\s+assistant|mid[- ]?market|junior\s+achievement|postgraduate)\M',
+        ' ',
+        'gi'
+    );
+
+    IF v_clean_title ~* '\m(junior|jr\.?|intern|internship|working student|werkstudent|student|trainee|graduate|new grad|apprentice|ausbildung|stagiaire|stage|entry[- ]?level|early career)\M'
+       AND v_clean_title !~* '\m(senior|sr\.?|director|vp|vice president|chief|manager|mgr|head|principal|staff|lead)\M' THEN
+        seniority := 'Junior / Entry';
+        seniority_source := 'title_rule';
+        RETURN NEXT;
+        RETURN;
+    ELSIF v_clean_title ~* '\m(director|head|vp|vice president|chief|manager|mgr)\M'
+       OR v_clean_title ~* '^(field\s+)?(cto|cfo|ceo|ciso|cro)\M' THEN
+        seniority := 'Manager / Director / Exec';
+        seniority_source := 'title_rule';
+        RETURN NEXT;
+        RETURN;
+    ELSIF v_clean_title ~* '\m(staff|principal|lead)\M' THEN
+        seniority := 'Staff / Principal / Lead';
+        seniority_source := 'title_rule';
+        RETURN NEXT;
+        RETURN;
+    ELSIF v_clean_title ~* '\m(senior|sr\.?)\M' THEN
+        seniority := 'Senior';
+        seniority_source := 'title_rule';
+        RETURN NEXT;
+        RETURN;
+    ELSIF v_clean_title ~* '\m(intermediate|mid[- ]?level|medior)\M' THEN
+        seniority := 'Mid / Intermediate';
+        seniority_source := 'title_rule';
+        RETURN NEXT;
+        RETURN;
+    END IF;
+
+    -- Tier 3: years_regex from cleaned description.
+    IF v_years IS NOT NULL THEN
+        IF v_years <= 1 THEN
+            seniority := 'Junior / Entry';
+        ELSIF v_years <= 4 THEN
+            seniority := 'Mid / Intermediate';
+        ELSE
+            seniority := 'Senior';
+        END IF;
+        seniority_source := 'years_regex';
+        RETURN NEXT;
+        RETURN;
+    END IF;
+
+    -- Tier 4: unclassified.
+    seniority := 'Non specificato';
+    seniority_source := 'unclassified';
+    RETURN NEXT;
+END;
+$$;
+
+-- 6. Compute-on-Write BEFORE trigger (fires derived work only when relevant inputs change).
+CREATE OR REPLACE FUNCTION trg_job_listings_compute_derived()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_clean_desc TEXT;
+    v_class RECORD;
+BEGIN
+    NEW.source := BTRIM(NEW.source);
+    NEW.source_id := BTRIM(NEW.source_id);
+    NEW.source_board := COALESCE(BTRIM(NEW.source_board), '');
+    IF NEW.source = 'greenhouse' AND NEW.source_board = '' THEN
+        NEW.source_board := 'gitlab';
+    END IF;
+    NEW.title := NULLIF(BTRIM(NEW.title), '');
+    NEW.company := NULLIF(BTRIM(NEW.company), '');
+    NEW.location := COALESCE(BTRIM(NEW.location), '');
+    NEW.url := NULLIF(BTRIM(NEW.url), '');
+    NEW.raw_seniority := NULLIF(BTRIM(NEW.raw_seniority), '');
+    NEW.removed := COALESCE(NEW.removed, FALSE);
+
+    IF NEW.removed THEN
+        NEW.removed_at := COALESCE(NEW.removed_at, NOW());
+    ELSE
+        NEW.removed_at := NULL;
+    END IF;
+
+    IF TG_OP = 'INSERT'
+       OR NEW.source IS DISTINCT FROM OLD.source
+       OR NEW.title IS DISTINCT FROM OLD.title
+       OR NEW.company IS DISTINCT FROM OLD.company
+       OR NEW.location IS DISTINCT FROM OLD.location
+       OR NEW.description IS DISTINCT FROM OLD.description
+       OR NEW.raw_seniority IS DISTINCT FROM OLD.raw_seniority
+       OR NEW.experience_required IS DISTINCT FROM OLD.experience_required
+       OR NEW.work_mode IS DISTINCT FROM OLD.work_mode
+       OR NEW.search_tsv IS NULL THEN
+
+        NEW.work_mode := derive_job_work_mode(
+            NEW.location,
+            NEW.title,
+            CASE
+                WHEN TG_OP = 'INSERT' OR NEW.work_mode IS DISTINCT FROM OLD.work_mode
+                    THEN NULLIF(NEW.work_mode, 'Non specificato')
+                ELSE NULL
+            END
+        );
+        NEW.country_or_area := derive_job_country_or_area(NEW.source, NEW.location);
+        v_clean_desc := COALESCE(clean_job_text(COALESCE(NEW.description, '')), '');
+
+        SELECT c.seniority, c.seniority_source, c.min_years_experience
+        INTO v_class
+        FROM classify_job_seniority(
+            NEW.title,
+            v_clean_desc,
+            NEW.raw_seniority,
+            NEW.experience_required
+        ) c;
+
+        NEW.seniority := v_class.seniority;
+        NEW.seniority_source := v_class.seniority_source;
+        NEW.min_years_experience := v_class.min_years_experience;
+
+        NEW.search_tsv :=
+            setweight(to_tsvector('simple', COALESCE(NEW.title, '')), 'A')
+            || setweight(to_tsvector('simple', COALESCE(NEW.company, '')), 'B')
+            || setweight(to_tsvector('simple', v_clean_desc), 'C');
+    END IF;
+
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_job_listings_compute_derived ON job_listings;
+CREATE TRIGGER trg_job_listings_compute_derived
+BEFORE INSERT OR UPDATE ON job_listings
+FOR EACH ROW
+EXECUTE FUNCTION trg_job_listings_compute_derived();
+
+-- 7. Reusable JSONB batch-upsert interface with IS DISTINCT FROM zero-MVCC-churn guard.
+CREATE OR REPLACE FUNCTION upsert_job_listings_batch(p_items JSONB)
+RETURNS TABLE (
+    processed_count INTEGER,
+    inserted_count INTEGER,
+    updated_count INTEGER,
+    skipped_count INTEGER
+)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+    IF p_items IS NULL OR jsonb_typeof(p_items) <> 'array' OR jsonb_array_length(p_items) = 0 THEN
+        processed_count := 0;
+        inserted_count := 0;
+        updated_count := 0;
+        skipped_count := 0;
+        RETURN NEXT;
+        RETURN;
+    END IF;
+
+    RETURN QUERY
+    WITH raw_items AS (
+        SELECT
+            BTRIM(COALESCE(x.source, '')) AS source,
+            COALESCE(BTRIM(x.source_board), '') AS source_board,
+            BTRIM(COALESCE(x.source_id, '')) AS source_id,
+            NULLIF(BTRIM(x.title), '') AS title,
+            NULLIF(BTRIM(x.company), '') AS company,
+            NULLIF(BTRIM(x.location), '') AS location,
+            NULLIF(x.description, '') AS description,
+            NULLIF(BTRIM(x.url), '') AS url,
+            x.source_updated_at,
+            x.published_at,
+            x.expires_at,
+            NULLIF(BTRIM(x.raw_seniority), '') AS raw_seniority,
+            x.experience_required,
+            COALESCE(
+                NULLIF(derive_job_work_mode(NULL, NULL, NULLIF(BTRIM(x.work_mode), '')), 'Non specificato'),
+                'Non specificato'
+            ) AS explicit_work_mode
+        FROM jsonb_to_recordset(p_items) AS x(
+            source TEXT,
+            source_board TEXT,
+            source_id TEXT,
+            title TEXT,
+            company TEXT,
+            location TEXT,
+            description TEXT,
+            url TEXT,
+            removed BOOLEAN,
+            source_updated_at TIMESTAMPTZ,
+            published_at TIMESTAMPTZ,
+            expires_at TIMESTAMPTZ,
+            raw_seniority TEXT,
+            experience_required BOOLEAN,
+            work_mode TEXT
+        )
+        WHERE BTRIM(COALESCE(x.source, '')) <> ''
+          AND BTRIM(COALESCE(x.source_id, '')) <> ''
+          AND COALESCE(x.removed, FALSE) IS FALSE
+          AND (x.expires_at IS NULL OR x.expires_at > NOW())
+    ),
+    deduped AS (
+        SELECT DISTINCT ON (r.source, r.source_id)
+            r.*
+        FROM raw_items r
+        ORDER BY r.source, r.source_id, r.source_updated_at DESC NULLS LAST
+    ),
+    upserted AS (
+        INSERT INTO job_listings (
+            source,
+            source_board,
+            source_id,
+            title,
+            company,
+            location,
+            description,
+            url,
+            removed,
+            last_seen,
+            source_updated_at,
+            removed_at,
+            published_at,
+            expires_at,
+            raw_seniority,
+            experience_required,
+            work_mode
+        )
+        SELECT
+            d.source,
+            d.source_board,
+            d.source_id,
+            d.title,
+            d.company,
+            COALESCE(d.location, ''),
+            COALESCE(d.description, ''),
+            d.url,
+            FALSE,
+            NOW(),
+            d.source_updated_at,
+            NULL,
+            d.published_at,
+            d.expires_at,
+            d.raw_seniority,
+            d.experience_required,
+            d.explicit_work_mode
+        FROM deduped d
+        ON CONFLICT (source, source_id) DO UPDATE SET
+            source_board = CASE WHEN EXCLUDED.source_board <> '' THEN EXCLUDED.source_board ELSE job_listings.source_board END,
+            title = COALESCE(EXCLUDED.title, job_listings.title),
+            company = COALESCE(EXCLUDED.company, job_listings.company),
+            location = COALESCE(NULLIF(EXCLUDED.location, ''), job_listings.location),
+            description = COALESCE(NULLIF(EXCLUDED.description, ''), job_listings.description),
+            url = COALESCE(EXCLUDED.url, job_listings.url),
+            removed = FALSE,
+            last_seen = NOW(),
+            source_updated_at = COALESCE(EXCLUDED.source_updated_at, job_listings.source_updated_at),
+            removed_at = NULL,
+            published_at = COALESCE(EXCLUDED.published_at, job_listings.published_at),
+            expires_at = COALESCE(EXCLUDED.expires_at, job_listings.expires_at),
+            raw_seniority = COALESCE(EXCLUDED.raw_seniority, job_listings.raw_seniority),
+            experience_required = COALESCE(EXCLUDED.experience_required, job_listings.experience_required),
+            work_mode = CASE
+                WHEN EXCLUDED.work_mode <> 'Non specificato' THEN EXCLUDED.work_mode
+                ELSE derive_job_work_mode(
+                    COALESCE(NULLIF(EXCLUDED.location, ''), job_listings.location),
+                    COALESCE(EXCLUDED.title, job_listings.title),
+                    NULL
+                )
+            END
+        WHERE (
+            job_listings.source_updated_at IS NULL
+            OR EXCLUDED.source_updated_at IS NULL
+            OR EXCLUDED.source_updated_at >= job_listings.source_updated_at
+        )
+          AND (
+            (CASE WHEN EXCLUDED.source_board <> '' THEN EXCLUDED.source_board ELSE job_listings.source_board END) IS DISTINCT FROM job_listings.source_board
+            OR COALESCE(EXCLUDED.title, job_listings.title) IS DISTINCT FROM job_listings.title
+            OR COALESCE(EXCLUDED.company, job_listings.company) IS DISTINCT FROM job_listings.company
+            OR COALESCE(NULLIF(EXCLUDED.location, ''), job_listings.location) IS DISTINCT FROM job_listings.location
+            OR md5(COALESCE(NULLIF(EXCLUDED.description, ''), job_listings.description, '')) IS DISTINCT FROM md5(COALESCE(job_listings.description, ''))
+            OR COALESCE(EXCLUDED.url, job_listings.url) IS DISTINCT FROM job_listings.url
+            OR job_listings.removed IS TRUE
+            OR COALESCE(EXCLUDED.source_updated_at, job_listings.source_updated_at) IS DISTINCT FROM job_listings.source_updated_at
+            OR COALESCE(EXCLUDED.published_at, job_listings.published_at) IS DISTINCT FROM job_listings.published_at
+            OR COALESCE(EXCLUDED.expires_at, job_listings.expires_at) IS DISTINCT FROM job_listings.expires_at
+            OR COALESCE(EXCLUDED.raw_seniority, job_listings.raw_seniority) IS DISTINCT FROM job_listings.raw_seniority
+            OR COALESCE(EXCLUDED.experience_required, job_listings.experience_required) IS DISTINCT FROM job_listings.experience_required
+            OR (CASE
+                WHEN EXCLUDED.work_mode <> 'Non specificato' THEN EXCLUDED.work_mode
+                ELSE derive_job_work_mode(
+                    COALESCE(NULLIF(EXCLUDED.location, ''), job_listings.location),
+                    COALESCE(EXCLUDED.title, job_listings.title),
+                    NULL
+                )
+            END) IS DISTINCT FROM job_listings.work_mode
+        )
+        RETURNING (xmax = 0) AS was_inserted
+    )
+    SELECT
+        (SELECT COUNT(*)::INTEGER FROM deduped) AS processed_count,
+        (SELECT COUNT(*)::INTEGER FROM upserted WHERE was_inserted) AS inserted_count,
+        (SELECT COUNT(*)::INTEGER FROM upserted WHERE NOT was_inserted) AS updated_count,
+        ((SELECT COUNT(*)::INTEGER FROM deduped) - (SELECT COUNT(*)::INTEGER FROM upserted)) AS skipped_count;
+END;
+$$;
+
+-- 8. Configurable technology dictionary & materialized job_technologies table.
 CREATE TABLE IF NOT EXISTS tech_dictionary (
     tech_name TEXT PRIMARY KEY,
     category TEXT NOT NULL,
@@ -96,7 +790,6 @@ CREATE TABLE IF NOT EXISTS tech_dictionary (
     enabled BOOLEAN NOT NULL DEFAULT TRUE
 );
 
--- Disable dictionary trigger during idempotent seed/resync to avoid double recomputation.
 DROP TRIGGER IF EXISTS trg_tech_dictionary_resync ON tech_dictionary;
 
 INSERT INTO tech_dictionary (tech_name, category, match_regex, strip_regex, case_sensitive, enabled)
@@ -161,8 +854,6 @@ ON CONFLICT (tech_name) DO UPDATE SET
     case_sensitive = EXCLUDED.case_sensitive,
     enabled = EXCLUDED.enabled;
 
--- Materialized match table (at most one row per (source, source_id, tech_name)) kept in sync
--- automatically via triggers on job_listings and tech_dictionary for sub-millisecond dashboard reads.
 CREATE TABLE IF NOT EXISTS job_technologies (
     source TEXT NOT NULL,
     source_id TEXT NOT NULL,
@@ -174,10 +865,16 @@ CREATE TABLE IF NOT EXISTS job_technologies (
 CREATE INDEX IF NOT EXISTS idx_job_technologies_tech_name
     ON job_technologies (tech_name, source, source_id);
 
-CREATE OR REPLACE FUNCTION refresh_job_technologies_for_row(p_source TEXT, p_source_id TEXT, p_title TEXT, p_description TEXT)
+CREATE OR REPLACE FUNCTION refresh_job_technologies_for_row(
+    p_source TEXT,
+    p_source_id TEXT,
+    p_title TEXT,
+    p_description TEXT
+)
 RETURNS VOID
 LANGUAGE plpgsql
-SECURITY DEFINER
+SECURITY INVOKER
+SET search_path = public, pg_temp
 AS $$
 DECLARE
     v_search_text TEXT;
@@ -206,7 +903,8 @@ $$;
 CREATE OR REPLACE FUNCTION trg_job_listings_sync_tech()
 RETURNS TRIGGER
 LANGUAGE plpgsql
-SECURITY DEFINER
+SECURITY INVOKER
+SET search_path = public, pg_temp
 AS $$
 BEGIN
     IF TG_OP = 'INSERT'
@@ -221,7 +919,8 @@ $$;
 CREATE OR REPLACE FUNCTION resync_all_job_technologies()
 RETURNS VOID
 LANGUAGE plpgsql
-SECURITY DEFINER
+SECURITY INVOKER
+SET search_path = public, pg_temp
 AS $$
 BEGIN
     TRUNCATE job_technologies;
@@ -251,7 +950,8 @@ $$;
 CREATE OR REPLACE FUNCTION trg_tech_dictionary_resync()
 RETURNS TRIGGER
 LANGUAGE plpgsql
-SECURITY DEFINER
+SECURITY INVOKER
+SET search_path = public, pg_temp
 AS $$
 BEGIN
     PERFORM resync_all_job_technologies();
@@ -265,7 +965,12 @@ AFTER INSERT OR UPDATE OF title, description ON job_listings
 FOR EACH ROW
 EXECUTE FUNCTION trg_job_listings_sync_tech();
 
--- Backfill / sync job_technologies right now for existing rows.
+-- Backfill derived Compute-on-Write columns for existing rows missing search_tsv.
+UPDATE job_listings
+SET search_tsv = NULL
+WHERE search_tsv IS NULL;
+
+-- Ensure job_technologies is in sync for existing rows.
 SELECT resync_all_job_technologies();
 
 CREATE TRIGGER trg_tech_dictionary_resync
@@ -273,140 +978,178 @@ AFTER INSERT OR UPDATE OR DELETE ON tech_dictionary
 FOR EACH STATEMENT
 EXECUTE FUNCTION trg_tech_dictionary_resync();
 
--- Enriched listing view with transparent, title-based seniority classification
--- explicitly separating identifiable tiers from 'Non classificabile'.
-DROP VIEW IF EXISTS v_job_listings_table, v_job_technologies, v_job_locations, v_job_listings_enriched;
+-- 9. Analytical views (all WITH (security_invoker = true), no redundant job_listings self-joins).
+DROP VIEW IF EXISTS v_source_health, v_job_listings_table, v_job_technologies, v_job_locations, v_job_listings_enriched;
 
-CREATE OR REPLACE VIEW v_job_listings_enriched AS
+CREATE VIEW v_job_listings_enriched
+WITH (security_invoker = true) AS
 SELECT
     j.source,
+    j.source_board,
     j.source_id,
-    BTRIM(j.title) AS title,
-    COALESCE(NULLIF(BTRIM(j.company), ''), 'Non specificata') AS company,
-    BTRIM(j.location) AS location,
+    j.title,
+    COALESCE(NULLIF(j.company, ''), 'Non specificata') AS company,
+    j.location,
+    j.work_mode,
+    j.country_or_area,
     j.description,
-    BTRIM(j.url) AS url,
-    COALESCE(j.removed, FALSE) AS removed,
+    j.url,
+    j.removed,
     j.first_seen,
+    j.published_at,
+    j.expires_at,
     j.last_seen,
+    j.last_checked_at,
     j.source_updated_at,
     j.removed_at,
-    CASE
-        WHEN BTRIM(j.title) ~* '\m(junior|jr\.?|intern|internship|trainee|graduate|entry[- ]?level|apprentice|student|stage)\M'
-             AND BTRIM(j.title) !~* '\m(senior|sr\.?|director|vp|chief|manager)\M'
-            THEN 'Junior / Entry'
-        WHEN (BTRIM(j.title) ~* '\m(director|head|vp|vice president|chief|manager|mgr)\M'
-              OR BTRIM(j.title) ~* '^(field\s+)?(cto|cfo|ceo|ciso|cro)\M')
-             AND BTRIM(j.title) !~* '\mexecutive assistant\M'
-            THEN 'Manager / Director / Exec'
-        WHEN BTRIM(j.title) ~* '\m(staff|principal|lead)\M'
-            THEN 'Staff / Principal / Lead'
-        WHEN BTRIM(j.title) ~* '\m(senior|sr\.?)\M'
-            THEN 'Senior'
-        WHEN BTRIM(j.title) ~* '\m(intermediate|mid[- ]?level)\M'
-            THEN 'Mid / Intermediate'
-        ELSE 'Non classificabile'
-    END AS seniority
+    j.min_years_experience,
+    j.seniority,
+    j.seniority_source,
+    j.search_tsv
 FROM job_listings j;
 
--- Normalized location tokens (splitting multi-location Greenhouse strings on ';').
-CREATE OR REPLACE VIEW v_job_locations AS
+CREATE VIEW v_job_locations
+WITH (security_invoker = true) AS
 WITH raw_tokens AS (
     SELECT
         j.source,
+        j.source_board,
         j.source_id,
-        j.company,
+        COALESCE(NULLIF(j.company, ''), 'Non specificata') AS company,
         j.seniority,
+        j.seniority_source,
+        j.work_mode,
         j.removed,
         j.first_seen,
+        j.published_at,
         CASE
             WHEN COALESCE(NULLIF(BTRIM(j.location), ''), '') = '' THEN 'Non specificata'
             ELSE BTRIM(token)
-        END AS raw_token
-    FROM v_job_listings_enriched j
+        END AS location_token
+    FROM job_listings j
     LEFT JOIN LATERAL regexp_split_to_table(
         CASE WHEN COALESCE(NULLIF(BTRIM(j.location), ''), '') = '' THEN 'Non specificata' ELSE j.location END,
         ';'
     ) AS token ON TRUE
-),
-normalized AS (
-    SELECT
-        source,
-        source_id,
-        company,
-        seniority,
-        removed,
-        first_seen,
-        CASE
-            WHEN raw_token = 'Remote Ireland' THEN 'Remote, Ireland'
-            WHEN raw_token = 'Remote, US' THEN 'Remote, United States'
-            ELSE raw_token
-        END AS location_token
-    FROM raw_tokens
 )
 SELECT
     source,
+    source_board,
     source_id,
     company,
     seniority,
+    seniority_source,
+    work_mode,
     removed,
     first_seen,
+    published_at,
     location_token,
-    CASE
-        WHEN location_token = 'Non specificata' THEN 'Non specificata'
-        WHEN location_token = 'Remote' THEN 'Remote (Unspecified)'
-        WHEN location_token ~* '^Remote,\s*(.+)$' THEN BTRIM(substring(location_token FROM '^Remote,\s*(.+)$'))
-        WHEN location_token ~* '^.+,\s*([^,]+)$' THEN BTRIM(substring(location_token FROM '^.+,\s*([^,]+)$'))
-        WHEN source = 'jobstream' THEN 'Sweden'
-        ELSE location_token
-    END AS country_or_area
-FROM normalized;
+    derive_job_country_or_area(source, location_token) AS country_or_area
+FROM raw_tokens;
 
--- Technology matches per listing (at most once per (source, source_id, tech_name)).
-CREATE OR REPLACE VIEW v_job_technologies AS
+CREATE VIEW v_job_technologies
+WITH (security_invoker = true) AS
 SELECT
     j.source,
+    j.source_board,
     j.source_id,
     j.title,
-    j.company,
+    COALESCE(NULLIF(j.company, ''), 'Non specificata') AS company,
     j.seniority,
+    j.seniority_source,
+    j.work_mode,
     j.removed,
     j.first_seen,
+    j.published_at,
     jt.tech_name,
     td.category
 FROM job_technologies jt
-JOIN v_job_listings_enriched j
+JOIN job_listings j
   ON j.source = jt.source AND j.source_id = jt.source_id
 JOIN tech_dictionary td
   ON td.tech_name = jt.tech_name AND td.enabled IS TRUE;
 
--- Browsable listing view with aggregated detected technologies for table display.
-CREATE OR REPLACE VIEW v_job_listings_table AS
+-- Eliminates redundant self-join on job_listings by joining job_technologies directly.
+CREATE VIEW v_job_listings_table
+WITH (security_invoker = true) AS
 SELECT
     j.source,
+    j.source_board,
     j.source_id,
     j.title,
-    j.company,
+    COALESCE(NULLIF(j.company, ''), 'Non specificata') AS company,
     j.seniority,
+    j.seniority_source,
+    j.work_mode,
+    j.country_or_area,
     j.location,
-    COALESCE(string_agg(jt.tech_name, ', ' ORDER BY jt.tech_name), '') AS technologies,
+    COALESCE(string_agg(td.tech_name, ', ' ORDER BY td.tech_name), '') AS technologies,
     j.first_seen,
+    j.published_at,
     j.last_seen,
     j.removed,
-    j.url
-FROM v_job_listings_enriched j
-LEFT JOIN v_job_technologies jt
+    j.removed_at,
+    j.url,
+    j.search_tsv
+FROM job_listings j
+LEFT JOIN job_technologies jt
   ON jt.source = j.source AND jt.source_id = j.source_id
-GROUP BY
-    j.source, j.source_id, j.title, j.company, j.seniority,
-    j.location, j.first_seen, j.last_seen, j.removed, j.url;
+LEFT JOIN tech_dictionary td
+  ON td.tech_name = jt.tech_name AND td.enabled IS TRUE
+GROUP BY j.source, j.source_id;
 
--- Read-only privileges for Grafana reader.
+CREATE VIEW v_source_health
+WITH (security_invoker = true) AS
+WITH counts AS (
+    SELECT
+        source,
+        source_board,
+        COUNT(*) FILTER (WHERE removed IS FALSE)::BIGINT AS active_count,
+        COUNT(*) FILTER (WHERE removed IS TRUE)::BIGINT AS removed_count
+    FROM job_listings
+    GROUP BY source, source_board
+)
+SELECT
+    s.source_key,
+    s.connector,
+    s.board_token,
+    s.display_name,
+    s.attribution_text,
+    s.endpoint_url,
+    s.poll_interval_minutes,
+    s.enabled,
+    s.etag,
+    s.last_modified,
+    s.last_checkpoint,
+    s.last_run_at,
+    s.last_success_at,
+    s.last_status,
+    s.last_count,
+    s.total_runs,
+    s.http_304_hits,
+    s.consecutive_failures,
+    s.last_error_at,
+    s.last_error,
+    COALESCE(SUM(c.active_count), 0)::BIGINT AS active_count,
+    COALESCE(SUM(c.removed_count), 0)::BIGINT AS removed_count
+FROM ingestion_sources s
+LEFT JOIN counts c
+  ON c.source = s.connector
+ AND (s.board_token = '' OR c.source_board = s.board_token)
+GROUP BY
+    s.source_key, s.connector, s.board_token, s.display_name, s.attribution_text,
+    s.endpoint_url, s.poll_interval_minutes, s.enabled, s.etag, s.last_modified,
+    s.last_checkpoint, s.last_run_at, s.last_success_at, s.last_status, s.last_count,
+    s.total_runs, s.http_304_hits, s.consecutive_failures, s.last_error_at, s.last_error;
+
+-- 10. Read-only privileges for Grafana reader.
 GRANT SELECT ON job_listings TO grafana_reader;
 GRANT SELECT ON ingestion_checkpoints TO grafana_reader;
+GRANT SELECT ON ingestion_sources TO grafana_reader;
 GRANT SELECT ON tech_dictionary TO grafana_reader;
 GRANT SELECT ON job_technologies TO grafana_reader;
 GRANT SELECT ON v_job_listings_enriched TO grafana_reader;
 GRANT SELECT ON v_job_locations TO grafana_reader;
 GRANT SELECT ON v_job_technologies TO grafana_reader;
 GRANT SELECT ON v_job_listings_table TO grafana_reader;
+GRANT SELECT ON v_source_health TO grafana_reader;

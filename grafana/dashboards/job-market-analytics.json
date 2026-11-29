@@ -107,7 +107,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Annunci unici\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen);",
+          "rawSql": "SELECT COUNT(*) AS \"Annunci unici\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen);",
           "refId": "A"
         }
       ],
@@ -174,7 +174,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Nuovi oggi\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND (first_seen AT TIME ZONE 'Europe/Rome')::date = (NOW() AT TIME ZONE 'Europe/Rome')::date;",
+          "rawSql": "SELECT COUNT(*) AS \"Nuovi oggi\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND (first_seen AT TIME ZONE 'Europe/Rome')::date = (NOW() AT TIME ZONE 'Europe/Rome')::date;",
           "refId": "A"
         }
       ],
@@ -241,7 +241,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Junior / Entry\"\nFROM v_job_listings_enriched\nWHERE seniority = 'Junior / Entry'\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen);",
+          "rawSql": "SELECT COUNT(*) AS \"Junior / Entry\"\nFROM v_job_listings_enriched\nWHERE seniority = 'Junior / Entry'\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen);",
           "refId": "A"
         }
       ],
@@ -381,7 +381,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT source AS \"Fonte\", COUNT(*) AS \"Annunci\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY source\nORDER BY \"Annunci\" DESC;",
+          "rawSql": "SELECT source AS \"Fonte\", COUNT(*) AS \"Annunci\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY source\nORDER BY \"Annunci\" DESC;",
           "refId": "A"
         }
       ],
@@ -453,7 +453,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT seniority AS \"Seniority\", COUNT(*) AS \"Annunci\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY seniority\nORDER BY \"Annunci\" DESC;",
+          "rawSql": "SELECT seniority AS \"Seniority\", COUNT(*) AS \"Annunci\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY seniority\nORDER BY \"Annunci\" DESC;",
           "refId": "A"
         }
       ],
@@ -550,7 +550,7 @@
           "editorMode": "code",
           "format": "time_series",
           "rawQuery": true,
-          "rawSql": "SELECT\n  date_trunc('day', first_seen AT TIME ZONE 'Europe/Rome') AT TIME ZONE 'Europe/Rome' AS time,\n  source AS metric,\n  COUNT(*) AS value\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY 1, 2\nORDER BY 1, 2;",
+          "rawSql": "SELECT\n  date_trunc('day', first_seen AT TIME ZONE 'Europe/Rome') AT TIME ZONE 'Europe/Rome' AS time,\n  source AS metric,\n  COUNT(*) AS value\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY 1, 2\nORDER BY 1, 2;",
           "refId": "A"
         }
       ],
@@ -634,7 +634,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT title, COUNT(*) AS total\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY title\nORDER BY total DESC, title ASC\nLIMIT 15;",
+          "rawSql": "SELECT title, COUNT(*) AS total\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY title\nORDER BY total DESC, title ASC\nLIMIT 15;",
           "refId": "A"
         }
       ],
@@ -720,7 +720,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT title, COUNT(*) AS total\nFROM v_job_listings_enriched\nWHERE seniority = 'Junior / Entry'\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY title\nORDER BY total DESC, title ASC\nLIMIT 15;",
+          "rawSql": "SELECT title, COUNT(*) AS total\nFROM v_job_listings_enriched\nWHERE seniority = 'Junior / Entry'\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY title\nORDER BY total DESC, title ASC\nLIMIT 15;",
           "refId": "A"
         }
       ],
@@ -805,7 +805,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT company, COUNT(*) AS total\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY company\nORDER BY total DESC, company ASC\nLIMIT 15;",
+          "rawSql": "SELECT company, COUNT(*) AS total\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY company\nORDER BY total DESC, company ASC\nLIMIT 15;",
           "refId": "A"
         }
       ],
@@ -890,7 +890,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT country_or_area, COUNT(DISTINCT (source, source_id)) AS total\nFROM v_job_locations\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY country_or_area\nORDER BY total DESC, country_or_area ASC\nLIMIT 20;",
+          "rawSql": "SELECT country_or_area, COUNT(DISTINCT (source, source_id)) AS total\nFROM v_job_locations\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY country_or_area\nORDER BY total DESC, country_or_area ASC\nLIMIT 20;",
           "refId": "A"
         }
       ],
@@ -975,7 +975,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT tech_name, COUNT(DISTINCT (source, source_id)) AS total\nFROM v_job_technologies\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY tech_name\nORDER BY total DESC, tech_name ASC\nLIMIT 20;",
+          "rawSql": "SELECT tech_name, COUNT(DISTINCT (source, source_id)) AS total\nFROM v_job_technologies\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY tech_name\nORDER BY total DESC, tech_name ASC\nLIMIT 20;",
           "refId": "A"
         }
       ],
@@ -1061,7 +1061,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT tech_name, COUNT(DISTINCT (source, source_id)) AS total\nFROM v_job_technologies\nWHERE seniority = 'Junior / Entry'\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY tech_name\nORDER BY total DESC, tech_name ASC\nLIMIT 20;",
+          "rawSql": "SELECT tech_name, COUNT(DISTINCT (source, source_id)) AS total\nFROM v_job_technologies\nWHERE seniority = 'Junior / Entry'\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY tech_name\nORDER BY total DESC, tech_name ASC\nLIMIT 20;",
           "refId": "A"
         }
       ],
@@ -1205,7 +1205,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT\n  title AS \"Titolo\",\n  company AS \"Azienda\",\n  source AS \"Fonte\",\n  seniority AS \"Seniority\",\n  location AS \"Località\",\n  technologies AS \"Tecnologie\",\n  first_seen AS \"First Seen\",\n  removed AS \"Rimosso\",\n  url AS \"Link\"\nFROM v_job_listings_table\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nORDER BY first_seen DESC, title ASC\nLIMIT 500;",
+          "rawSql": "SELECT\n  title AS \"Titolo\",\n  company AS \"Azienda\",\n  source AS \"Fonte\",\n  seniority AS \"Seniority\",\n  location AS \"Località\",\n  technologies AS \"Tecnologie\",\n  first_seen AS \"First Seen\",\n  removed AS \"Rimosso\",\n  url AS \"Link\"\nFROM v_job_listings_table\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nORDER BY first_seen DESC, title ASC\nLIMIT 500;",
           "refId": "A"
         }
       ],
@@ -1217,7 +1217,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "eg5o2qjmpr18ge"
       },
-      "description": "Stato persistente dei checkpoint e dell'ultima sincronizzazione per sorgente.",
+      "description": "Osservabilità e stato di salute delle sorgenti configurate (connector, board, intervallo, conteggi attivi/rimossi, HTTP 304 cache hits ed eventuali errori).",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -1225,13 +1225,14 @@
             "cellOptions": {
               "type": "auto"
             },
+            "filterable": true,
             "inspect": false
           }
         },
         "overrides": []
       },
       "gridPos": {
-        "h": 5,
+        "h": 7,
         "w": 24,
         "x": 0,
         "y": 53
@@ -1254,11 +1255,11 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT\n  source AS \"Fonte\",\n  last_checkpoint AS \"Ultimo Checkpoint\",\n  last_run_at AS \"Ultima Esecuzione\",\n  last_status AS \"Stato\",\n  last_count AS \"Record Elaborati\",\n  details AS \"Dettagli\"\nFROM ingestion_checkpoints\nORDER BY source;",
+          "rawSql": "SELECT\n  source_key AS \"Source Key\",\n  display_name AS \"Fonte\",\n  connector AS \"Connector\",\n  board_token AS \"Board\",\n  poll_interval_minutes AS \"Intervallo (min)\",\n  enabled AS \"Attiva\",\n  last_status AS \"Stato\",\n  active_count AS \"Attivi\",\n  removed_count AS \"Rimossi\",\n  last_count AS \"Ultimo Batch\",\n  total_runs AS \"Run Totali\",\n  http_304_hits AS \"HTTP 304 Hits\",\n  consecutive_failures AS \"Errori Consecutivi\",\n  last_run_at AS \"Ultima Esecuzione\",\n  last_success_at AS \"Ultimo Successo\",\n  last_error_at AS \"Ultimo Errore\",\n  last_error AS \"Dettaglio Errore\"\nFROM v_source_health\nORDER BY enabled DESC, poll_interval_minutes ASC, source_key ASC;",
           "refId": "A"
         }
       ],
-      "title": "Stato Pipeline & Checkpoint Persistenti",
+      "title": "Source Health & Observability",
       "type": "table"
     }
   ],
