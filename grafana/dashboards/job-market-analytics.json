@@ -15,7 +15,7 @@
       }
     ]
   },
-  "description": "Demo Job Market Analytics: acquisizione da Greenhouse (GitLab) e JobStream (Arbetsformedlingen, EN). Le statistiche si riferiscono esclusivamente alle fonti acquisite e first_seen indica la prima acquisizione nel database.",
+  "description": "Demo Job Market Analytics: acquisizione multi-fonte da Greenhouse, Lever, JobStream (Arbetsförmedlingen, EN), Jobicy, Himalayas e Arbeitnow (EU). Le statistiche si riferiscono esclusivamente alle fonti configurate e first_seen indica la prima acquisizione nel database locale.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -40,7 +40,7 @@
           "showLineNumbers": false,
           "showMiniMap": false
         },
-        "content": "### Job Market Analytics (Demo)\n- **Perimetro dei dati**: le metriche riflettono esclusivamente le fonti configurate (**Greenhouse GitLab** snapshot + **JobStream Arbetsförmedlingen `en`** incrementale 10m), **non l'intero mercato del lavoro**.\n- **`published_at` vs `first_seen`**: `published_at` indica la data di pubblicazione originale dichiarata dalla fonte (ove fornita), mentre `first_seen` indica la **prima acquisizione** nel database locale (preservata nelle riesecuzioni idempotenti).\n- **Storico rimozioni & Seniority**: gli annunci chiusi/rimossi restano storicizzati (`removed = true`, `removed_at`) senza eliminazione; la seniority usa una cascata deterministica trasparente (`api_native` → `title_rule` → `years_regex` → `Non specificato`) e le tecnologie vengono rilevate su testo pulito (**max 1 per tecnologia per annuncio**).",
+        "content": "### Job Market Analytics (Demo)\n- **Perimetro dei dati e attribuzione**: le metriche riflettono esclusivamente le fonti configurate (**Greenhouse**, **Lever**, **JobStream (Arbetsförmedlingen `en`)**, **Jobicy**, **Himalayas** e **Arbeitnow EU**), **non l'intero mercato del lavoro**. Ogni riga della tabella consultabile riporta l'attribuzione esplicita della fonte e il link diretto all'annuncio/candidatura originale.\n- **`published_at` vs `first_seen`**: `published_at` indica la data di pubblicazione originale dichiarata dalla fonte (ove fornita), mentre `first_seen` indica la **prima acquisizione** nel database locale (preservata nelle riesecuzioni idempotenti).\n- **Storico rimozioni & Seniority**: gli annunci chiusi/scaduti restano storicizzati (`removed = true`, `removed_at`) senza eliminazione; la seniority usa una cascata deterministica trasparente (`api_native` → `title_rule` → `years_regex` → `Non specificato`) e le tecnologie vengono rilevate su testo pulito (**max 1 per tecnologia per annuncio**).",
         "mode": "markdown"
       },
       "pluginVersion": "13.3.2",
@@ -1309,6 +1309,18 @@
           {
             "matcher": {
               "id": "byName",
+              "options": "Attribuzione Fonte"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 210
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
               "options": "Fonte"
             },
             "properties": [
@@ -1401,7 +1413,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT\n  title AS \"Titolo\",\n  company AS \"Azienda\",\n  source AS \"Fonte\",\n  seniority AS \"Seniority\",\n  location AS \"Località\",\n  technologies AS \"Tecnologie\",\n  published_at AS \"Pubblicato\",\n  first_seen AS \"First Seen\",\n  removed AS \"Rimosso\",\n  removed_at AS \"Rimosso il\",\n  url AS \"Link\"\nFROM v_job_listings_table\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nORDER BY first_seen DESC, title ASC\nLIMIT 500;",
+          "rawSql": "SELECT\n  title AS \"Titolo\",\n  company AS \"Azienda\",\n  source_attribution AS \"Attribuzione Fonte\",\n  source AS \"Fonte\",\n  seniority AS \"Seniority\",\n  location AS \"Località\",\n  technologies AS \"Tecnologie\",\n  published_at AS \"Pubblicato\",\n  first_seen AS \"First Seen\",\n  removed AS \"Rimosso\",\n  removed_at AS \"Rimosso il\",\n  url AS \"Link\"\nFROM v_job_listings_table\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nORDER BY first_seen DESC, title ASC\nLIMIT 500;",
           "refId": "A"
         }
       ],

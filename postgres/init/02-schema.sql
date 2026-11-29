@@ -210,9 +210,9 @@ VALUES
     ('greenhouse:adyen',  'greenhouse', 'adyen',  'Greenhouse (Adyen)',  'Greenhouse — Adyen Careers',  'https://boards-api.greenhouse.io/v1/boards/adyen/jobs?content=true',  30, FALSE),
     ('lever:spotify',     'lever',      'spotify','Lever (Spotify)',     'Lever — Spotify Careers',     'https://api.lever.co/v0/postings/spotify?mode=json',                  30, FALSE),
     ('jobstream',         'jobstream',  '',       'JobStream (Sweden)',  'Arbetsförmedlingen JobStream', 'https://jobstream.api.jobtechdev.se/v2/stream',                      10, TRUE),
-    ('jobicy',            'jobicy',     '',       'Jobicy (Remote)',     'Jobicy Remote Jobs',          'https://jobicy.com/api/v2/remote-jobs',                               60, FALSE),
-    ('himalayas',         'himalayas',  '',       'Himalayas (Remote)',  'Himalayas Remote Jobs',       'https://himalayas.app/jobs/api',                                      60, FALSE),
-    ('arbeitnow',         'arbeitnow',  '',       'Arbeitnow (EU)',      'Arbeitnow Job Board',         'https://www.arbeitnow.com/api/job-board-api',                         60, FALSE)
+    ('jobicy',            'jobicy',     '',       'Jobicy (Remote)',     'Jobicy Remote Jobs',          'https://jobicy.com/api/jobs',                                         60, TRUE),
+    ('himalayas',         'himalayas',  '',       'Himalayas (Remote)',  'Himalayas Remote Jobs',       'https://himalayas.app/jobs/api',                                      60, TRUE),
+    ('arbeitnow',         'arbeitnow',  '',       'Arbeitnow (EU)',      'Arbeitnow Job Board',         'https://www.arbeitnow.com/api/job-board-api',                         60, TRUE)
 ON CONFLICT (source_key) DO UPDATE SET
     connector = EXCLUDED.connector,
     board_token = EXCLUDED.board_token,
@@ -220,6 +220,14 @@ ON CONFLICT (source_key) DO UPDATE SET
     attribution_text = EXCLUDED.attribution_text,
     endpoint_url = EXCLUDED.endpoint_url,
     poll_interval_minutes = EXCLUDED.poll_interval_minutes;
+
+-- Activate hourly public job feeds on existing volumes where they are still pending initial rollout.
+UPDATE ingestion_sources
+SET enabled = TRUE
+WHERE source_key IN ('jobicy', 'himalayas', 'arbeitnow')
+  AND enabled IS FALSE
+  AND last_status = 'pending'
+  AND total_runs = 0;
 
 -- Seed initial checkpoint/run state from legacy ingestion_checkpoints if not yet populated.
 UPDATE ingestion_sources s
@@ -335,6 +343,14 @@ BEGIN
         RETURN 'United States';
     ELSIF v_clean ~* '^(uk|u\.k\.)$' THEN
         RETURN 'United Kingdom';
+    ELSIF v_clean ~* '^(de|deutschland)$' THEN
+        RETURN 'Germany';
+    ELSIF v_clean ~* '^(nl|nederland)$' THEN
+        RETURN 'Netherlands';
+    ELSIF v_clean ~* '^(ch|schweiz|suisse)$' THEN
+        RETURN 'Switzerland';
+    ELSIF v_clean ~* '^(at|österreich)$' THEN
+        RETURN 'Austria';
     ELSIF v_clean ~* '^(worldwide|anywhere|global)$' THEN
         RETURN 'Worldwide';
     ELSIF p_source = 'jobstream' THEN
@@ -959,6 +975,185 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION record_ingestion_source_success(
+    p_source_key TEXT,
+    p_count INTEGER,
+    p_etag TEXT DEFAULT NULL,
+    p_last_modified TEXT DEFAULT NULL
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+    UPDATE ingestion_sources
+    SET etag = COALESCE(NULLIF(BTRIM(p_etag), ''), etag),
+        last_modified = COALESCE(NULLIF(BTRIM(p_last_modified), ''), last_modified),
+        last_run_at = NOW(),
+        last_success_at = NOW(),
+        last_status = 'ok',
+        last_count = GREATEST(COALESCE(p_count, 0), 0),
+        total_runs = total_runs + 1,
+        consecutive_failures = 0
+    WHERE source_key = p_source_key;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION record_ingestion_source_304(
+    p_source_key TEXT,
+    p_etag TEXT DEFAULT NULL,
+    p_last_modified TEXT DEFAULT NULL
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+    UPDATE ingestion_sources
+    SET etag = COALESCE(NULLIF(BTRIM(p_etag), ''), etag),
+        last_modified = COALESCE(NULLIF(BTRIM(p_last_modified), ''), last_modified),
+        last_run_at = NOW(),
+        last_success_at = NOW(),
+        last_status = 'not_modified',
+        last_count = 0,
+        total_runs = total_runs + 1,
+        http_304_hits = http_304_hits + 1,
+        consecutive_failures = 0
+    WHERE source_key = p_source_key;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION sweep_expired_job_listings()
+RETURNS TABLE (
+    expired_count INTEGER
+)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+    RETURN QUERY
+    WITH swept AS (
+        UPDATE job_listings
+        SET removed = TRUE,
+            removed_at = COALESCE(removed_at, expires_at, NOW())
+        WHERE removed IS FALSE
+          AND expires_at IS NOT NULL
+          AND expires_at <= NOW()
+        RETURNING source_id
+    )
+    SELECT COUNT(*)::INTEGER AS expired_count FROM swept;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION select_stale_paginated_urls(
+    p_limit INTEGER DEFAULT 15,
+    p_stale_after INTERVAL DEFAULT INTERVAL '24 hours'
+)
+RETURNS TABLE (
+    source TEXT,
+    source_id TEXT,
+    url TEXT
+)
+LANGUAGE SQL
+STABLE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+    SELECT j.source, j.source_id, j.url
+    FROM job_listings j
+    WHERE j.source IN ('jobicy', 'arbeitnow')
+      AND j.removed IS FALSE
+      AND j.url IS NOT NULL
+      AND BTRIM(j.url) <> ''
+      AND (j.last_checked_at IS NULL OR j.last_checked_at <= NOW() - p_stale_after)
+    ORDER BY
+        j.last_checked_at ASC NULLS FIRST,
+        md5(j.source || ':' || j.source_id || ':' || to_char(date_trunc('hour', NOW()), 'YYYYMMDDHH24')),
+        j.first_seen ASC
+    LIMIT LEAST(GREATEST(COALESCE(p_limit, 15), 0), 15);
+$$;
+
+CREATE OR REPLACE FUNCTION apply_head_check_results_batch(p_results JSONB)
+RETURNS TABLE (
+    processed_count INTEGER,
+    alive_count INTEGER,
+    removed_count INTEGER,
+    ignored_count INTEGER
+)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+    IF p_results IS NULL OR jsonb_typeof(p_results) <> 'array' OR jsonb_array_length(p_results) = 0 THEN
+        processed_count := 0;
+        alive_count := 0;
+        removed_count := 0;
+        ignored_count := 0;
+        RETURN NEXT;
+        RETURN;
+    END IF;
+
+    RETURN QUERY
+    WITH raw_checks AS (
+        SELECT
+            BTRIM(COALESCE(x.source, '')) AS source,
+            BTRIM(COALESCE(x.source_id, '')) AS source_id,
+            x.status_code
+        FROM jsonb_to_recordset(p_results) AS x(
+            source TEXT,
+            source_id TEXT,
+            status_code INTEGER
+        )
+        WHERE BTRIM(COALESCE(x.source, '')) IN ('jobicy', 'arbeitnow')
+          AND BTRIM(COALESCE(x.source_id, '')) <> ''
+          AND x.status_code IS NOT NULL
+    ),
+    deduped AS (
+        SELECT DISTINCT ON (r.source, r.source_id)
+            r.source,
+            r.source_id,
+            r.status_code
+        FROM raw_checks r
+        ORDER BY r.source, r.source_id
+    ),
+    marked_removed AS (
+        UPDATE job_listings j
+        SET removed = TRUE,
+            removed_at = COALESCE(j.removed_at, NOW()),
+            last_checked_at = NOW()
+        FROM deduped d
+        WHERE j.source = d.source
+          AND j.source_id = d.source_id
+          AND j.removed IS FALSE
+          AND d.status_code IN (404, 410)
+        RETURNING j.source, j.source_id
+    ),
+    marked_alive AS (
+        UPDATE job_listings j
+        SET last_checked_at = NOW()
+        FROM deduped d
+        WHERE j.source = d.source
+          AND j.source_id = d.source_id
+          AND j.removed IS FALSE
+          AND d.status_code = 200
+        RETURNING j.source, j.source_id
+    )
+    SELECT
+        (SELECT COUNT(*)::INTEGER FROM deduped) AS processed_count,
+        (SELECT COUNT(*)::INTEGER FROM marked_alive) AS alive_count,
+        (SELECT COUNT(*)::INTEGER FROM marked_removed) AS removed_count,
+        (
+            (SELECT COUNT(*)::INTEGER FROM deduped)
+            - (SELECT COUNT(*)::INTEGER FROM marked_alive)
+            - (SELECT COUNT(*)::INTEGER FROM marked_removed)
+        ) AS ignored_count;
+END;
+$$;
+
 -- 8. Configurable technology dictionary & materialized job_technologies table.
 CREATE TABLE IF NOT EXISTS tech_dictionary (
     tech_name TEXT PRIMARY KEY,
@@ -1255,6 +1450,18 @@ SELECT
     j.source,
     j.source_board,
     j.source_id,
+    COALESCE(
+        src.attribution_text,
+        CASE j.source
+            WHEN 'jobicy' THEN 'Jobicy Remote Jobs'
+            WHEN 'himalayas' THEN 'Himalayas Remote Jobs'
+            WHEN 'arbeitnow' THEN 'Arbeitnow Job Board'
+            WHEN 'jobstream' THEN 'Arbetsförmedlingen JobStream'
+            WHEN 'greenhouse' THEN 'Greenhouse'
+            WHEN 'lever' THEN 'Lever'
+            ELSE initcap(j.source)
+        END
+    ) AS source_attribution,
     j.title,
     COALESCE(NULLIF(j.company, ''), 'Non specificata') AS company,
     j.seniority,
@@ -1271,11 +1478,19 @@ SELECT
     j.url,
     j.search_tsv
 FROM job_listings j
+LEFT JOIN LATERAL (
+    SELECT s.attribution_text
+    FROM ingestion_sources s
+    WHERE s.connector = j.source
+      AND (s.board_token = '' OR s.board_token = j.source_board)
+    ORDER BY (s.board_token = j.source_board) DESC
+    LIMIT 1
+) src ON TRUE
 LEFT JOIN job_technologies jt
   ON jt.source = j.source AND jt.source_id = j.source_id
 LEFT JOIN tech_dictionary td
   ON td.tech_name = jt.tech_name AND td.enabled IS TRUE
-GROUP BY j.source, j.source_id;
+GROUP BY j.source, j.source_id, src.attribution_text;
 
 CREATE VIEW v_source_health
 WITH (security_invoker = true) AS
