@@ -2,15 +2,16 @@
 
 Demo funzionante di acquisizione, normalizzazione, persistenza e visualizzazione degli annunci di lavoro con **n8n**, **PostgreSQL 16** e **Grafana**, orchestrata tramite **Docker Compose**.
 
-> **Nota di perimetro**: questa è una demo dimostrativa, non il progetto TAP definitivo. Tutte le statistiche esposte si riferiscono **esclusivamente alle fonti acquisite** (bacheca Greenhouse di GitLab e annunci in lingua inglese di JobStream), non all'intero mercato del lavoro. Il campo `first_seen` indica la data/ora di **prima acquisizione** nel database locale, non necessariamente la data di pubblicazione originale dell'annuncio.
+> **Nota di perimetro**: questa è una demo dimostrativa, non il progetto TAP definitivo. Tutte le statistiche esposte si riferiscono **esclusivamente alle fonti acquisite** (bacheche aziendali Greenhouse di GitLab e Adyen, bacheca Lever di Spotify, annunci in lingua inglese di JobStream e i feed pubblici Jobicy, Himalayas e Arbeitnow), non all'intero mercato del lavoro. Il campo `first_seen` indica la data/ora di **prima acquisizione** nel database locale, non necessariamente la data di pubblicazione originale dell'annuncio.
 
 ---
 
 ## Architettura
 
 ```text
-  Greenhouse API (snapshot GitLab) ──┐
-                                     ├──▶ n8n (ogni 10 min) ──▶ PostgreSQL 16 (jobs) ──▶ Grafana 13.3.2
+  Greenhouse/Lever (GitLab, Adyen,
+  Spotify: snapshot ogni 30 min) ────┐
+                                     ├──▶ n8n (10/30/60 min) ─▶ PostgreSQL 16 (jobs) ──▶ Grafana 13.3.2
   JobStream API (stream EN + rem.) ──┘        │                      │
                                               └─ checkpoint & sync ──┴─ tech_dictionary + viste (read-only grafana_reader)
 ```
@@ -33,7 +34,11 @@ Rete Docker condivisa: `jobs-net` (`external: true` in `compose.yaml`).
 - [`.env.example`](.env.example): template delle variabili d'ambiente (senza password reali); `.env` è ignorato da [`.gitignore`](.gitignore).
 - [`postgres/init/01-init.sh`](postgres/init/01-init.sh): creazione iniziale del ruolo read-only `grafana_reader` (eseguito solo su volume `jobs_data` vuoto).
 - [`postgres/init/02-schema.sql`](postgres/init/02-schema.sql): schema idempotente (`job_listings`, `ingestion_checkpoints`, `tech_dictionary`, `job_technologies`), funzione `clean_job_text()`, trigger di sincronizzazione e viste analitiche (`v_job_listings_enriched`, `v_job_locations`, `v_job_technologies`, `v_job_listings_table`).
-- [`n8n/workflows/job-market-ingestion.json`](n8n/workflows/job-market-ingestion.json): workflow n8n versionabile senza credenziali/segreti.
+- [`n8n/workflows/corporate-ats-snapshots.json`](n8n/workflows/corporate-ats-snapshots.json): `Corporate ATS Snapshots (30m)`, snapshot delle bacheche Greenhouse/Lever abilitate in `ingestion_sources`.
+- [`n8n/workflows/jobstream-incremental.json`](n8n/workflows/jobstream-incremental.json): `JobStream Incremental Ingestion (10m)`.
+- [`n8n/workflows/public-job-feeds.json`](n8n/workflows/public-job-feeds.json): `Public Job Feeds & Closure Checks (60m)` (Jobicy, Himalayas, Arbeitnow).
+- [`n8n/workflows/job-market-ingestion.json`](n8n/workflows/job-market-ingestion.json): workflow monolitico legacy, **ritirato** (`active: false`), conservato solo come riferimento storico.
+- I workflow sono versionabili senza credenziali/segreti.
 - [`grafana/provisioning/dashboards/dashboards.yaml`](grafana/provisioning/dashboards/dashboards.yaml): provider di provisioning automatico dashboard.
 - [`grafana/dashboards/job-market-analytics.json`](grafana/dashboards/job-market-analytics.json): dashboard Grafana completa (`uid: job-market-analytics`).
 - [`grafana/provisioning/datasources/postgres.yaml.example`](grafana/provisioning/datasources/postgres.yaml.example): template di provisioning datasource per installazioni da zero.
@@ -42,14 +47,15 @@ Rete Docker condivisa: `jobs-net` (`external: true` in `compose.yaml`).
 
 ## Logica di acquisizione e affidabilità
 
-### Workflow n8n (`Job Market Ingestion (Greenhouse + JobStream)`)
+### Workflow n8n
 
-- **Schedulazione**: `Schedule Trigger` attivo e pubblicato ogni **10 minuti** (`Europe/Rome`), affiancato da `Manual Trigger` per esecuzioni su richiesta.
-- **Greenhouse (snapshot)**:
-  - Chiama `https://boards-api.greenhouse.io/v1/boards/gitlab/jobs?content=true`.
-  - Verifica con `If Greenhouse Non-Empty` che `jobs.length > 0` prima di processare o riconciliare (protezione da risposte vuote o errori transitori).
-  - Normalizza i campi con `Edit Fields` (trim degli spazi, campi case-sensitive, nessuna alterazione di `first_seen`).
-  - Riconcilia gli annunci non più presenti nello snapshot marcando `removed = TRUE` e `removed_at = NOW()` in PostgreSQL e registra lo stato in `ingestion_checkpoints`.
+- **Schedulazione**: tre workflow indipendenti, pubblicati e attivi (`Europe/Rome`), ciascuno con `Schedule Trigger` e `Manual Trigger` per esecuzioni su richiesta: `JobStream Incremental Ingestion` ogni **10 minuti**, `Corporate ATS Snapshots` ogni **30 minuti**, `Public Job Feeds & Closure Checks` ogni **60 minuti**. Il monolite legacy `Job Market Ingestion (Greenhouse Legacy)` è ritirato (non pubblicato).
+- **Bacheche aziendali ATS (`Corporate ATS Snapshots (30m)`, workflow separato)**:
+  - Legge dinamicamente da `ingestion_sources` le bacheche abilitate con connettore `greenhouse` o `lever` (oggi `greenhouse:gitlab`, `greenhouse:adyen`, `lever:spotify`): aggiungere una bacheca richiede solo una riga nel registro, non modifiche al workflow.
+  - Una sola richiesta HTTP per bacheca con `User-Agent`, `Accept` e intestazioni condizionali `If-None-Match` / `If-Modified-Since` dall'ultimo `ETag` / `Last-Modified`; gli errori (rete, HTTP ≠ 200/304, payload non valido, errore SQL) sono isolati per bacheca e registrati con `record_ingestion_source_error`.
+  - **HTTP 304**: nessun upsert; `record_ingestion_source_304` incrementa `http_304_hits` e aggiorna `last_run_at`.
+  - **HTTP 200**: `ingest_ats_board_snapshot()` normalizza il payload (Greenhouse `{jobs:[...]}` o Lever `[...]`: data di pubblicazione, dipartimento, modalità di lavoro, descrizione completa), esegue un unico upsert JSONB batch per bacheca che preserva `first_seen` e salta le righe invariate, poi `reconcile_board_snapshot()` marca `removed = TRUE` (preservando `removed_at`) gli annunci assenti dallo snapshot, limitatamente alla coppia `(source, source_board)`. Nessuna riga viene mai cancellata e uno snapshot vuoto non rimuove nulla (protezione da risposte vuote transitorie).
+  - L'API pubblica Greenhouse non espone un campo nativo per la modalità di lavoro: per Greenhouse `work_mode` è derivato da località/titolo, mentre per Lever si usa `workplaceType`. Il dipartimento Greenhouse è il primo di `departments`; per Lever `categories.department` (in mancanza `categories.team`).
 - **JobStream (flusso incrementale)**:
   - Legge l'ultimo checkpoint da `ingestion_checkpoints` (fallback a `NOW() - 24h`) con un margine di sovrapposizione di 5 minuti, formattato in `Europe/Stockholm` come richiesto dall'API `updated-after`.
   - Usa `alwaysOutputData: true` sulla chiamata HTTP così i cicli senza nuovi eventi (`[]`) completano correttamente senza bloccare `Merge` e aggiornano `last_run_at`.
@@ -132,7 +138,7 @@ cp .env.example .env
 cp grafana/provisioning/datasources/postgres.yaml.example grafana/provisioning/datasources/postgres.yaml
 ```
 
-4. Avvia lo stack e importa/pubblica il workflow n8n (`n8n/workflows/job-market-ingestion.json`) configurando la credenziale Postgres in n8n UI (`http://localhost:5678`).
+4. Avvia lo stack e importa/pubblica i workflow n8n attivi (`corporate-ats-snapshots.json`, `jobstream-incremental.json`, `public-job-feeds.json` in `n8n/workflows/`) configurando la credenziale Postgres in n8n UI (`http://localhost:5678`). Il workflow legacy `job-market-ingestion.json` non va pubblicato.
 
 ---
 

@@ -324,7 +324,7 @@ console.log("Live n8n JobStream workflow published & active:", { id: wf.id, name
 '
 pass "Standalone JobStream 10m workflow contract & live published state verified"
 
-echo "=== 3. Legacy workflow stripped of JobStream while keeping Greenhouse operational ==="
+echo "=== 3. Legacy workflow stripped of JobStream (Greenhouse now lives in Corporate ATS Snapshots; legacy retired) ==="
 python3 - <<'PY'
 import json, pathlib, sys
 
@@ -348,7 +348,8 @@ docker exec n8n node -e '
 const { DatabaseSync } = require("node:sqlite");
 const db = new DatabaseSync("/home/node/.n8n/database.sqlite", { readOnly: true });
 const wf = db.prepare("SELECT id, name, active, nodes FROM workflow_entity WHERE id = ?").get("GSaqA5IGpEqRNJGl");
-if (!wf || wf.active !== 1) { console.error("Legacy workflow missing or inactive"); process.exit(1); }
+if (!wf) { console.error("Legacy workflow missing"); process.exit(1); }
+if (wf.active !== 0) { console.error("Legacy workflow must stay retired (unpublished): its unscoped Greenhouse reconcile would clash with Corporate ATS Snapshots"); process.exit(1); }
 const nodesStr = (wf.nodes || "").toLowerCase();
 if (nodesStr.includes("jobstream") || nodesStr.includes("jobtechdev.se")) {
   console.error("Live legacy workflow in n8n still contains JobStream nodes!");
@@ -358,9 +359,9 @@ if (!nodesStr.includes("boards-api.greenhouse.io/v1/boards/gitlab/jobs")) {
   console.error("Live legacy workflow missing Greenhouse node!");
   process.exit(1);
 }
-console.log("Live legacy workflow verified: Greenhouse-only and active.");
+console.log("Live legacy workflow verified: no JobStream nodes and retired.");
 '
-pass "Legacy workflow cleaned of JobStream polling while keeping Greenhouse operational"
+pass "Legacy workflow cleaned of JobStream polling and retired"
 
 echo "=== 4. Grafana dashboard panels: removed_at & published_at vs first_seen under grafana_reader ==="
 python3 - <<'PY'

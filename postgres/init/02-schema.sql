@@ -41,6 +41,7 @@ ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS min_years_experience SMALLINT;
 ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS seniority TEXT NOT NULL DEFAULT 'Non specificato';
 ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS seniority_source TEXT NOT NULL DEFAULT 'unclassified';
 ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS search_tsv TSVECTOR;
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS department TEXT;
 
 -- Normalize legacy NULL removed/removed_at/board/whitespace before enforcing CHECK constraints.
 UPDATE job_listings
@@ -207,8 +208,8 @@ INSERT INTO ingestion_sources (
 )
 VALUES
     ('greenhouse:gitlab', 'greenhouse', 'gitlab', 'Greenhouse (GitLab)', 'Greenhouse — GitLab Careers', 'https://boards-api.greenhouse.io/v1/boards/gitlab/jobs?content=true', 30, TRUE),
-    ('greenhouse:adyen',  'greenhouse', 'adyen',  'Greenhouse (Adyen)',  'Greenhouse — Adyen Careers',  'https://boards-api.greenhouse.io/v1/boards/adyen/jobs?content=true',  30, FALSE),
-    ('lever:spotify',     'lever',      'spotify','Lever (Spotify)',     'Lever — Spotify Careers',     'https://api.lever.co/v0/postings/spotify?mode=json',                  30, FALSE),
+    ('greenhouse:adyen',  'greenhouse', 'adyen',  'Greenhouse (Adyen)',  'Greenhouse — Adyen Careers',  'https://boards-api.greenhouse.io/v1/boards/adyen/jobs?content=true',  30, TRUE),
+    ('lever:spotify',     'lever',      'spotify','Lever (Spotify)',     'Lever — Spotify Careers',     'https://api.lever.co/v0/postings/spotify?mode=json',                  30, TRUE),
     ('jobstream',         'jobstream',  '',       'JobStream (Sweden)',  'Arbetsförmedlingen JobStream', 'https://jobstream.api.jobtechdev.se/v2/stream',                      10, TRUE),
     ('jobicy',            'jobicy',     '',       'Jobicy (Remote)',     'Jobicy Remote Jobs',          'https://jobicy.com/api/jobs',                                         60, TRUE),
     ('himalayas',         'himalayas',  '',       'Himalayas (Remote)',  'Himalayas Remote Jobs',       'https://himalayas.app/jobs/api',                                      60, TRUE),
@@ -225,6 +226,14 @@ ON CONFLICT (source_key) DO UPDATE SET
 UPDATE ingestion_sources
 SET enabled = TRUE
 WHERE source_key IN ('jobicy', 'himalayas', 'arbeitnow')
+  AND enabled IS FALSE
+  AND last_status = 'pending'
+  AND total_runs = 0;
+
+-- Activate the additional corporate ATS boards (Corporate ATS Snapshots, 30m) on existing volumes.
+UPDATE ingestion_sources
+SET enabled = TRUE
+WHERE source_key IN ('greenhouse:adyen', 'lever:spotify')
   AND enabled IS FALSE
   AND last_status = 'pending'
   AND total_runs = 0;
@@ -665,6 +674,7 @@ BEGIN
             x.expires_at,
             NULLIF(BTRIM(x.raw_seniority), '') AS raw_seniority,
             x.experience_required,
+            NULLIF(BTRIM(x.department), '') AS department,
             COALESCE(
                 NULLIF(derive_job_work_mode(NULL, NULL, NULLIF(BTRIM(x.work_mode), '')), 'Non specificato'),
                 'Non specificato'
@@ -684,7 +694,8 @@ BEGIN
             expires_at TIMESTAMPTZ,
             raw_seniority TEXT,
             experience_required BOOLEAN,
-            work_mode TEXT
+            work_mode TEXT,
+            department TEXT
         )
         WHERE BTRIM(COALESCE(x.source, '')) <> ''
           AND BTRIM(COALESCE(x.source_id, '')) <> ''
@@ -715,7 +726,8 @@ BEGIN
             expires_at,
             raw_seniority,
             experience_required,
-            work_mode
+            work_mode,
+            department
         )
         SELECT
             d.source,
@@ -734,7 +746,8 @@ BEGIN
             d.expires_at,
             d.raw_seniority,
             d.experience_required,
-            d.explicit_work_mode
+            d.explicit_work_mode,
+            d.department
         FROM deduped d
         ON CONFLICT (source, source_id) DO UPDATE SET
             source_board = CASE WHEN EXCLUDED.source_board <> '' THEN EXCLUDED.source_board ELSE job_listings.source_board END,
@@ -751,6 +764,7 @@ BEGIN
             expires_at = COALESCE(EXCLUDED.expires_at, job_listings.expires_at),
             raw_seniority = COALESCE(EXCLUDED.raw_seniority, job_listings.raw_seniority),
             experience_required = COALESCE(EXCLUDED.experience_required, job_listings.experience_required),
+            department = COALESCE(EXCLUDED.department, job_listings.department),
             work_mode = CASE
                 WHEN EXCLUDED.work_mode <> 'Non specificato' THEN EXCLUDED.work_mode
                 ELSE derive_job_work_mode(
@@ -777,6 +791,7 @@ BEGIN
             OR COALESCE(EXCLUDED.expires_at, job_listings.expires_at) IS DISTINCT FROM job_listings.expires_at
             OR COALESCE(EXCLUDED.raw_seniority, job_listings.raw_seniority) IS DISTINCT FROM job_listings.raw_seniority
             OR COALESCE(EXCLUDED.experience_required, job_listings.experience_required) IS DISTINCT FROM job_listings.experience_required
+            OR COALESCE(EXCLUDED.department, job_listings.department) IS DISTINCT FROM job_listings.department
             OR (CASE
                 WHEN EXCLUDED.work_mode <> 'Non specificato' THEN EXCLUDED.work_mode
                 ELSE derive_job_work_mode(
@@ -1022,6 +1037,168 @@ BEGIN
         http_304_hits = http_304_hits + 1,
         consecutive_failures = 0
     WHERE source_key = p_source_key;
+END;
+$$;
+
+-- Board-scoped snapshot reconciliation for full-snapshot ATS boards (Greenhouse, Lever).
+-- Soft-removes active rows of exactly (p_source, p_source_board) whose id is missing from the
+-- snapshot. Never deletes; empty/NULL/non-array id lists are a no-op so an empty upstream
+-- response can never wipe a board.
+CREATE OR REPLACE FUNCTION reconcile_board_snapshot(
+    p_source TEXT,
+    p_source_board TEXT,
+    p_active_ids JSONB
+)
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_removed INTEGER;
+BEGIN
+    IF p_active_ids IS NULL
+       OR jsonb_typeof(p_active_ids) <> 'array'
+       OR jsonb_array_length(p_active_ids) = 0
+       OR BTRIM(COALESCE(p_source, '')) = ''
+       OR BTRIM(COALESCE(p_source_board, '')) = '' THEN
+        RETURN 0;
+    END IF;
+
+    UPDATE job_listings j
+    SET removed = TRUE,
+        removed_at = COALESCE(j.removed_at, NOW())
+    WHERE j.source = BTRIM(p_source)
+      AND j.source_board = BTRIM(p_source_board)
+      AND j.removed IS FALSE
+      AND NOT EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements_text(p_active_ids) AS a(id)
+          WHERE BTRIM(a.id) = j.source_id
+      );
+
+    GET DIAGNOSTICS v_removed = ROW_COUNT;
+    RETURN v_removed;
+END;
+$$;
+
+-- Ingest one full HTTP 200 board snapshot from a corporate ATS registered in ingestion_sources:
+-- normalise (Greenhouse {jobs:[...]} or Lever [...]), batch-upsert, reconcile the board and
+-- record success (with the response ETag / Last-Modified for the next conditional request).
+CREATE OR REPLACE FUNCTION ingest_ats_board_snapshot(
+    p_source_key TEXT,
+    p_body JSONB,
+    p_etag TEXT DEFAULT NULL,
+    p_last_modified TEXT DEFAULT NULL
+)
+RETURNS TABLE (
+    processed_count INTEGER,
+    inserted_count INTEGER,
+    updated_count INTEGER,
+    skipped_count INTEGER,
+    removed_count INTEGER
+)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_connector TEXT;
+    v_board TEXT;
+    v_company TEXT;
+    v_items JSONB;
+    v_up RECORD;
+BEGIN
+    -- Lever postings carry no employer name: use the registry brand, e.g. 'Lever (Spotify)' -> 'Spotify'.
+    SELECT s.connector,
+           s.board_token,
+           COALESCE(NULLIF(BTRIM(substring(s.display_name FROM '\(([^)]+)\)\s*$')), ''), initcap(s.board_token))
+    INTO v_connector, v_board, v_company
+    FROM ingestion_sources s
+    WHERE s.source_key = p_source_key;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Unknown ingestion source key: %', p_source_key;
+    END IF;
+    IF v_connector NOT IN ('greenhouse', 'lever') OR BTRIM(v_board) = '' THEN
+        RAISE EXCEPTION 'Source % (connector %) is not a corporate ATS board', p_source_key, v_connector;
+    END IF;
+
+    IF v_connector = 'greenhouse' THEN
+        SELECT COALESCE(jsonb_agg(jsonb_build_object(
+            'source', 'greenhouse',
+            'source_board', v_board,
+            'source_id', j->>'id',
+            'title', j->>'title',
+            'company', j->>'company_name',
+            'location', j->'location'->>'name',
+            'description', j->>'content',
+            'url', j->>'absolute_url',
+            'source_updated_at', j->>'updated_at',
+            'published_at', j->>'first_published',
+            'department', j->'departments'->0->>'name'
+        )), '[]'::jsonb)
+        INTO v_items
+        FROM jsonb_array_elements(
+            CASE WHEN jsonb_typeof(p_body->'jobs') = 'array' THEN p_body->'jobs' ELSE '[]'::jsonb END
+        ) AS t(j)
+        WHERE jsonb_typeof(j) = 'object';
+    ELSE
+        SELECT COALESCE(jsonb_agg(jsonb_build_object(
+            'source', 'lever',
+            'source_board', v_board,
+            'source_id', j->>'id',
+            'title', j->>'text',
+            'company', v_company,
+            'location', j->'categories'->>'location',
+            'description', concat_ws(
+                E'\n\n',
+                COALESCE(NULLIF(BTRIM(j->>'descriptionPlain'), ''), NULLIF(BTRIM(j->>'description'), '')),
+                (
+                    SELECT string_agg(concat_ws(E'\n', l->>'text', l->>'content'), E'\n\n' ORDER BY l_ord)
+                    FROM jsonb_array_elements(
+                        CASE WHEN jsonb_typeof(j->'lists') = 'array' THEN j->'lists' ELSE '[]'::jsonb END
+                    ) WITH ORDINALITY AS lt(l, l_ord)
+                ),
+                NULLIF(BTRIM(j->>'additionalPlain'), '')
+            ),
+            'url', j->>'hostedUrl',
+            'published_at', CASE
+                WHEN COALESCE(j->>'createdAt', '') ~ '^\d+(\.\d+)?$'
+                    THEN to_timestamp((j->>'createdAt')::double precision / 1000.0)
+                ELSE NULL
+            END,
+            'work_mode', j->>'workplaceType',
+            'department', COALESCE(
+                NULLIF(BTRIM(j->'categories'->>'department'), ''),
+                NULLIF(BTRIM(j->'categories'->>'team'), '')
+            )
+        )), '[]'::jsonb)
+        INTO v_items
+        FROM jsonb_array_elements(
+            CASE WHEN jsonb_typeof(p_body) = 'array' THEN p_body ELSE '[]'::jsonb END
+        ) AS t(j)
+        WHERE jsonb_typeof(j) = 'object';
+    END IF;
+
+    SELECT * INTO v_up FROM upsert_job_listings_batch(v_items);
+
+    processed_count := v_up.processed_count;
+    inserted_count := v_up.inserted_count;
+    updated_count := v_up.updated_count;
+    skipped_count := v_up.skipped_count;
+    removed_count := reconcile_board_snapshot(
+        v_connector,
+        v_board,
+        (
+            SELECT COALESCE(jsonb_agg(i->>'source_id'), '[]'::jsonb)
+            FROM jsonb_array_elements(v_items) AS it(i)
+            WHERE BTRIM(COALESCE(i->>'source_id', '')) <> ''
+        )
+    );
+
+    PERFORM record_ingestion_source_success(p_source_key, processed_count, p_etag, p_last_modified);
+    RETURN NEXT;
 END;
 $$;
 
