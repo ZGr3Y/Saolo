@@ -2,19 +2,34 @@
 
 Demo funzionante di acquisizione, normalizzazione, persistenza e visualizzazione degli annunci di lavoro con **n8n**, **PostgreSQL 16** e **Grafana**, orchestrata tramite **Docker Compose**.
 
-> **Nota di perimetro**: questa è una demo dimostrativa, non il progetto TAP definitivo. Tutte le statistiche esposte si riferiscono **esclusivamente alle fonti acquisite** (bacheche aziendali Greenhouse di GitLab e Adyen, bacheca Lever di Spotify, annunci in lingua inglese di JobStream e i feed pubblici Jobicy, Himalayas e Arbeitnow), non all'intero mercato del lavoro. Il campo `first_seen` indica la data/ora di **prima acquisizione** nel database locale, non necessariamente la data di pubblicazione originale dell'annuncio.
+> **Nota di perimetro**: questa è una demo dimostrativa, non il progetto TAP definitivo. Tutte le statistiche esposte si riferiscono **esclusivamente alle 6 fonti acquisite** (bacheche aziendali Greenhouse di GitLab e Adyen, bacheca Lever di Spotify, annunci in lingua inglese di JobStream e i feed pubblici Jobicy, Himalayas e Arbeitnow), non all'intero mercato del lavoro. Il campo `first_seen` indica la data/ora di **prima acquisizione** nel database locale; `published_at` è la data di pubblicazione dichiarata dalla fonte (quando disponibile).
 
 ---
 
 ## Architettura
 
 ```text
-  Greenhouse/Lever (GitLab, Adyen,
-  Spotify: snapshot ogni 30 min) ────┐
-                                     ├──▶ n8n (10/30/60 min) ─▶ PostgreSQL 16 (jobs) ──▶ Grafana 13.3.2
-  JobStream API (stream EN + rem.) ──┘        │                      │
-                                              └─ checkpoint & sync ──┴─ tech_dictionary + viste (read-only grafana_reader)
+  Greenhouse (GitLab, Adyen) ─┐
+  Lever (Spotify)            ─┴─▶ Corporate ATS Snapshots (30m) ─┐
+  JobStream (Arbetsförmedlingen) ─▶ JobStream Incremental (10m) ─┼─▶ PostgreSQL 16 (jobs) ──▶ Grafana 13.3.2
+  Jobicy, Himalayas, Arbeitnow ──▶ Public Job Feeds &           ─┘    │  Compute-on-Write        (grafana_reader,
+                                   Closure Checks (60m)               │  trigger + viste         sola lettura)
+                                                                      └─ ingestion_sources (registro, ETag, 304, errori)
 ```
+
+### Fonti attive
+
+| Fonte | `source` / `source_board` | Connettore | Intervallo | Strategia |
+|---|---|---|---|---|
+| Greenhouse — GitLab Careers | `greenhouse` / `gitlab` | `greenhouse` | 30 min | snapshot completo + riconciliazione rimozioni |
+| Greenhouse — Adyen Careers | `greenhouse` / `adyen` | `greenhouse` | 30 min | snapshot completo + riconciliazione rimozioni |
+| Lever — Spotify Careers | `lever` / `spotify` | `lever` | 30 min | snapshot completo + riconciliazione rimozioni |
+| Arbetsförmedlingen JobStream | `jobstream` | `jobstream` | 10 min | stream incrementale `updated-after` (solo `en`) con eventi di rimozione |
+| Jobicy Remote Jobs | `jobicy` | `jobicy` | 60 min | feed paginato + controlli `HEAD` di chiusura |
+| Himalayas Remote Jobs | `himalayas` | `himalayas` | 60 min | feed paginato + `expires_at` (sweep scadenze) |
+| Arbeitnow Job Board | `arbeitnow` | `arbeitnow` | 60 min | feed + controlli `HEAD` di chiusura |
+
+Il registro `ingestion_sources` è la fonte di verità per endpoint, intervalli, attribuzione, ultimo `ETag`/`Last-Modified` e osservabilità (`total_runs`, `http_304_hits`, `consecutive_failures`, `last_error`), esposto in Grafana tramite `v_source_health`.
 
 ### Componenti e container
 
@@ -30,64 +45,126 @@ Rete Docker condivisa: `jobs-net` (`external: true` in `compose.yaml`).
 
 ## Struttura del repository
 
-- [`compose.yaml`](compose.yaml): orchestrazione riproducibile dei tre servizi con healthcheck, dipendenze e volumi/rete esterni preservati.
+- [`compose.yaml`](compose.yaml): orchestrazione riproducibile dei tre servizi con hardening, healthcheck, dipendenze e volumi/rete esterni preservati.
 - [`.env.example`](.env.example): template delle variabili d'ambiente (senza password reali); `.env` è ignorato da [`.gitignore`](.gitignore).
 - [`postgres/init/01-init.sh`](postgres/init/01-init.sh): creazione iniziale del ruolo read-only `grafana_reader` (eseguito solo su volume `jobs_data` vuoto).
-- [`postgres/init/02-schema.sql`](postgres/init/02-schema.sql): schema idempotente (`job_listings`, `ingestion_checkpoints`, `tech_dictionary`, `job_technologies`), funzione `clean_job_text()`, trigger di sincronizzazione e viste analitiche (`v_job_listings_enriched`, `v_job_locations`, `v_job_technologies`, `v_job_listings_table`).
-- [`n8n/workflows/corporate-ats-snapshots.json`](n8n/workflows/corporate-ats-snapshots.json): `Corporate ATS Snapshots (30m)`, snapshot delle bacheche Greenhouse/Lever abilitate in `ingestion_sources`.
+- [`postgres/init/02-schema.sql`](postgres/init/02-schema.sql): schema canonico idempotente (`job_listings`, `ingestion_sources`, `tech_dictionary`, `job_technologies`), funzioni di normalizzazione e classificazione, trigger Compute-on-Write, interfacce batch JSONB e viste analitiche `security_invoker`.
+- [`n8n/workflows/corporate-ats-snapshots.json`](n8n/workflows/corporate-ats-snapshots.json): `Corporate ATS Snapshots (30m)`.
 - [`n8n/workflows/jobstream-incremental.json`](n8n/workflows/jobstream-incremental.json): `JobStream Incremental Ingestion (10m)`.
-- [`n8n/workflows/public-job-feeds.json`](n8n/workflows/public-job-feeds.json): `Public Job Feeds & Closure Checks (60m)` (Jobicy, Himalayas, Arbeitnow).
+- [`n8n/workflows/public-job-feeds.json`](n8n/workflows/public-job-feeds.json): `Public Job Feeds & Closure Checks (60m)`.
 - [`n8n/workflows/job-market-ingestion.json`](n8n/workflows/job-market-ingestion.json): workflow monolitico legacy, **ritirato** (`active: false`), conservato solo come riferimento storico.
-- I workflow sono versionabili senza credenziali/segreti.
-- [`grafana/provisioning/dashboards/dashboards.yaml`](grafana/provisioning/dashboards/dashboards.yaml): provider di provisioning automatico dashboard.
-- [`grafana/dashboards/job-market-analytics.json`](grafana/dashboards/job-market-analytics.json): dashboard Grafana completa (`uid: job-market-analytics`).
+- [`grafana/provisioning/dashboards/dashboards.yaml`](grafana/provisioning/dashboards/dashboards.yaml) e [`grafana/dashboards/job-market-analytics.json`](grafana/dashboards/job-market-analytics.json): dashboard provisionata (`uid: job-market-analytics`).
 - [`grafana/provisioning/datasources/postgres.yaml.example`](grafana/provisioning/datasources/postgres.yaml.example): template di provisioning datasource per installazioni da zero.
+- [`tests/`](tests/): script di verifica end-to-end sullo stack locale (vedi [Verifica](#verifica)).
+
+I workflow sono versionabili senza credenziali/segreti.
 
 ---
 
-## Logica di acquisizione e affidabilità
+## Workflow n8n (3 workflow modulari)
 
-### Workflow n8n
+Tre workflow indipendenti, pubblicati e attivi (`Europe/Rome`), ciascuno con `Schedule Trigger` e `Manual Trigger`. Ogni fonte è isolata: un errore di rete, HTTP o SQL viene registrato con `record_ingestion_source_error()` senza bloccare le altre.
 
-- **Schedulazione**: tre workflow indipendenti, pubblicati e attivi (`Europe/Rome`), ciascuno con `Schedule Trigger` e `Manual Trigger` per esecuzioni su richiesta: `JobStream Incremental Ingestion` ogni **10 minuti**, `Corporate ATS Snapshots` ogni **30 minuti**, `Public Job Feeds & Closure Checks` ogni **60 minuti**. Il monolite legacy `Job Market Ingestion (Greenhouse Legacy)` è ritirato (non pubblicato).
-- **Bacheche aziendali ATS (`Corporate ATS Snapshots (30m)`, workflow separato)**:
-  - Legge dinamicamente da `ingestion_sources` le bacheche abilitate con connettore `greenhouse` o `lever` (oggi `greenhouse:gitlab`, `greenhouse:adyen`, `lever:spotify`): aggiungere una bacheca richiede solo una riga nel registro, non modifiche al workflow.
-  - Una sola richiesta HTTP per bacheca con `User-Agent`, `Accept` e intestazioni condizionali `If-None-Match` / `If-Modified-Since` dall'ultimo `ETag` / `Last-Modified`; gli errori (rete, HTTP ≠ 200/304, payload non valido, errore SQL) sono isolati per bacheca e registrati con `record_ingestion_source_error`.
-  - **HTTP 304**: nessun upsert; `record_ingestion_source_304` incrementa `http_304_hits` e aggiorna `last_run_at`.
-  - **HTTP 200**: `ingest_ats_board_snapshot()` normalizza il payload (Greenhouse `{jobs:[...]}` o Lever `[...]`: data di pubblicazione, dipartimento, modalità di lavoro, descrizione completa), esegue un unico upsert JSONB batch per bacheca che preserva `first_seen` e salta le righe invariate, poi `reconcile_board_snapshot()` marca `removed = TRUE` (preservando `removed_at`) gli annunci assenti dallo snapshot, limitatamente alla coppia `(source, source_board)`. Nessuna riga viene mai cancellata e uno snapshot vuoto non rimuove nulla (protezione da risposte vuote transitorie).
-  - L'API pubblica Greenhouse non espone un campo nativo per la modalità di lavoro: per Greenhouse `work_mode` è derivato da località/titolo, mentre per Lever si usa `workplaceType`. Il dipartimento Greenhouse è il primo di `departments`; per Lever `categories.department` (in mancanza `categories.team`).
-- **JobStream (flusso incrementale)**:
-  - Legge l'ultimo checkpoint da `ingestion_checkpoints` (fallback a `NOW() - 24h`) con un margine di sovrapposizione di 5 minuti, formattato in `Europe/Stockholm` come richiesto dall'API `updated-after`.
-  - Usa `alwaysOutputData: true` sulla chiamata HTTP così i cicli senza nuovi eventi (`[]`) completano correttamente senza bloccare `Merge` e aggiornano `last_run_at`.
-  - Ramo attivi (`Filter`): filtra `identified_language = 'en'` e `removed = false`, normalizza con `Edit Fields1` (incluso `.trim()` su `url` per evitare spazi iniziali).
-  - Ramo rimossi (`Filter JobStream Removed`): intercetta gli eventi con `removed = true` (che JobStream invia con `identified_language = null` e campi descrittivi nulli) e aggiorna **solo** i record già tracciati (`UPDATE job_listings SET removed = TRUE ...`), preservando `title`, `company`, `location`, `description`, `url` e `first_seen` senza inserire tombstone di altre lingue.
-  - Aggiorna il checkpoint persistente su `ingestion_checkpoints` tramite `Aggregate` + `Update JobStream Checkpoint`.
-- **Idempotenza e aggiornamenti fuori ordine**:
-  - `INSERT ... ON CONFLICT (source, source_id) DO UPDATE` preserva `first_seen` e aggiorna `last_seen`.
-  - La clausola `WHERE job_listings.source_updated_at IS NULL OR EXCLUDED.source_updated_at IS NULL OR EXCLUDED.source_updated_at >= job_listings.source_updated_at` scarta eventuali aggiornamenti più vecchi rispetto allo stato già salvato.
+- **`Corporate ATS Snapshots (30m)`**: legge dinamicamente da `ingestion_sources` le bacheche abilitate con connettore `greenhouse` o `lever` (aggiungere una bacheca richiede solo una riga nel registro). Una richiesta per bacheca con intestazioni condizionali `If-None-Match` / `If-Modified-Since`. **HTTP 304** → `record_ingestion_source_304()` senza alcun upsert; **HTTP 200** → `ingest_ats_board_snapshot()` normalizza Greenhouse `{jobs:[...]}` o Lever `[...]`, esegue un unico upsert batch e `reconcile_board_snapshot()` marca come rimossi (mai cancellati) gli annunci assenti, limitatamente alla coppia `(source, source_board)`. Uno snapshot vuoto non rimuove nulla.
+- **`JobStream Incremental Ingestion (10m)`**: checkpoint persistente in `ingestion_sources` con 5 minuti di sovrapposizione (`updated-after` in `Europe/Stockholm`), ramo attivi (`identified_language = 'en'`) aggregato in un upsert batch, ramo rimozioni applicato con `apply_job_removals_batch()` solo ai record già tracciati, avanzamento monotono con `advance_jobstream_checkpoint()`.
+- **`Public Job Feeds & Closure Checks (60m)`**: Jobicy (fino a 2 pagine), Himalayas (fino a 3 pagine) e Arbeitnow con richieste condizionali e upsert batch per fonte; `sweep_expired_job_listings()` chiude gli annunci con `expires_at` passato; al massimo **15 richieste `HEAD`/ora** (`select_stale_paginated_urls`) verificano gli URL Jobicy/Arbeitnow non controllati da 24 h: `404`/`410` → rimosso, `200` → vivo, altri esiti ignorati.
 
-### Normalizzazione testuale, tecnologie e seniority (PostgreSQL)
+Tutte le richieste usano `User-Agent: TAP-JobMarketAnalytics-Demo/1.0 (Academic/Non-Commercial)` e intervalli conservativi (10/30/60 minuti).
 
-- **Pulizia HTML**: `clean_job_text()` decodifica le entità HTML codificate (es. `&lt;p&gt;`, `&quot;`, `&amp;`), rimuove i tag HTML sostituendoli con spazi e normalizza gli spazi bianchi.
-- **Dizionario tecnologie (`tech_dictionary`)**: tabella configurabile con regex delimitate (`(^|[^[:alnum:]_])...([^[:alnum:]_]|$)`), flag `case_sensitive` (es. `Go` e `Swift` sensibili alle maiuscole) e `strip_regex` (es. rimozione di `Go-to-Market` prima di cercare `Go`) per prevenire falsi positivi come `Java` in `JavaScript`, `SQL` in `PostgreSQL`, `Git` in `GitLab` o `swift` come aggettivo inglese.
-- **Conteggio unico per annuncio**: la tabella `job_technologies` (sincronizzata via trigger su `job_listings` e `tech_dictionary`) ha chiave primaria `(source, source_id, tech_name)`, garantendo al massimo 1 match per tecnologia per annuncio e tempi di query nell'ordine di pochi millisecondi.
-- **Seniority trasparente da titolo**: classificata in `v_job_listings_enriched` in `Junior / Entry`, `Mid / Intermediate`, `Senior`, `Staff / Principal / Lead`, `Manager / Director / Exec` (escludendo falsi match come `Mid-Market` o `Executive Assistant`) e `Non classificabile` quando il titolo non contiene indicatori espliciti.
+---
+
+## Ottimizzazioni computazionali
+
+- **HTTP 304 / richieste condizionali**: `ETag` e `Last-Modified` salvati per fonte; una risposta 304 non produce parsing né scritture (contatore `http_304_hits`).
+- **Upsert JSONB batch**: `upsert_job_listings_batch()` riceve l'intero batch in un solo statement (`jsonb_to_recordset` + `INSERT ... ON CONFLICT`), deduplica le chiavi, preserva `first_seen`, scarta aggiornamenti fuori ordine (`source_updated_at`) e salta le righe invariate con una guardia `IS DISTINCT FROM` (zero churn MVCC).
+- **Compute-on-Write**: il trigger `BEFORE INSERT OR UPDATE` calcola `work_mode`, `country_or_area`, seniority (`seniority`, `seniority_source`, `min_years_experience`) e il `tsvector` di ricerca **solo quando cambiano gli input** (titolo, azienda, località, descrizione, campi nativi). Le tecnologie sono materializzate in `job_technologies` da un trigger `AFTER` su titolo/descrizione. Le query della dashboard leggono valori già calcolati.
+- **Ricerca full-text indicizzata**: `search_tsv` (titolo peso A, azienda B, descrizione pulita C) con indice `GIN` `idx_job_listings_search_tsv`.
+- **Ricalibrazione senza churn**: `refresh_job_listings_derived()` riapplica le regole di classificazione alle righe esistenti scrivendo solo quelle i cui valori derivati cambiano (eseguita automaticamente da `02-schema.sql`).
+- **Pruning delle esecuzioni n8n**: `EXECUTIONS_DATA_PRUNE=true`, max 24 h / 100 esecuzioni, nessun salvataggio delle esecuzioni riuscite (`EXECUTIONS_DATA_SAVE_ON_SUCCESS=none`), salvataggio completo degli errori.
+
+---
+
+## Normalizzazione, seniority e tecnologie (PostgreSQL)
+
+### Pulizia testo
+
+`clean_job_text()` decodifica le entità HTML (anche doppiamente codificate), rimuove i tag e normalizza gli spazi; tutte le regex lavorano sul testo pulito.
+
+### Cascata di seniority deterministica (`classify_job_seniority`)
+
+Nessun modello generativo: ogni classificazione è riproducibile e ne viene salvata l'origine in `seniority_source`.
+
+1. **`api_native`**: campi strutturati della fonte. Jobicy `jobLevel` e Himalayas `seniority` mappano `Junior/Entry-level` → `Junior / Entry`, `Midweight/Mid-level` → `Mid / Intermediate`, `Senior` → `Senior`; JobStream `experience_required = false` → `Junior / Entry` (regola coperta dalle fixture: nel corpus attuale tutti gli annunci JobStream in inglese richiedono esperienza). Valori generici (`Any`) sono ignorati. I livelli nativi *Director/Manager/Exec* **non** sono considerati affidabili (l'audit sui dati reali ha mostrato Jobicy assegnare `Director` a ruoli individuali come *Account Executive* o *LLM Engineer*) e passano ai livelli successivi. Un segnale entry-level nativo contraddetto dal titolo (parole senior come `Senior`, `Staff`, `Principal`, `Director`, `VP`, `Chief`, `Head`, oppure un ruolo `Manager` senza sostantivo entry-level, es. *Project Manager* etichettato *Entry-level*) non produce mai `Junior / Entry` e passa alle regole sul titolo.
+2. **`title_rule`**: regole multilingua sul titolo. Indicatori entry-level forti (`Intern`, `Internship`, `Working Student`, `Werkstudent`, `Praktikum`/`Pflichtpraktikum`/`Praktikant`, `Apprentice`, `Ausbildung`, `Azubi`, `Stagiaire`, `Stage`, `Stagista`, `Tirocinio`, `Alternance`, `Trainee`) prevalgono su parole di ruolo come *Manager* (es. *Werkstudent:in Booking Manager:in*); indicatori deboli (`Junior`, `Graduate`, `New Grad`, `Entry-level`, `Early Career`, `Student`) sono annullati anche da `Lead`. I falsi amici vengono neutralizzati prima del confronto: `Associate Director` (resta Director), `Associate Counsel`, `Executive Assistant`, `Mid-Market`, `Postgraduate`, `Early-Stage`, `Stage Manager` e lo staff dei programmi entry-level (`Internship Program Manager`, `Early Career Recruiter`, `Student Success Manager`). Seguono `Manager / Director / Exec`, `Staff / Principal / Lead`, `Senior`, `Mid / Intermediate` (`Intermediate`, `Mid-level`, `Medior`).
+3. **`years_regex`**: anni minimi di esperienza richiesti nella descrizione (`extract_min_years_experience`): `0–1` → `Junior / Entry`, `2–4` → `Mid / Intermediate`, `5+` → `Senior`. Riconosce frasi in inglese, tedesco, francese, svedese e italiano (`5+ years of experience`, `Experience: 3+ years`, `10 years’ … experience`, `2 Jahre Berufserfahrung`, `1 à 2 ans d'expérience`, `3 års erfarenhet`). Ignora storia aziendale (`founded over 25 years ago`, `we have 20 years of experience`, `with over 15 years…`), età minima (`18+ years old`, `18 years of age`, `18 years or older`) e durate contrattuali (`2-year contract`, `3 year fixed-term`). Se l'annuncio indica più requisiti (es. *5+ anni in totale, 1+ anno con Kubernetes*), vale il **più alto** dei minimi dichiarati.
+4. **`unclassified`** → `Non specificato`.
+
+### Modalità di lavoro e geografia
+
+`work_mode` (`Remote`, `Hybrid`, `Onsite`, `Non specificato`) usa prima il campo nativo della fonte (es. Lever `workplaceType`, feed remoti), poi località/titolo (`remote`, `hybrid`, `Homeoffice`, `télétravail`, `on-site`, `vor Ort`, …). `country_or_area` rimuove dalla località ogni token di modalità o di sede (`Remote job`, `Homeoffice`, `France (Remote)`, `Anywhere in France`, `London or remote within the UK`, `Munich Office`, `Oxford HQ`, `Europe Timezone`), normalizza alias (`UK`, `USA`, `UAE`, `KSA`, …) e codici di stato USA non ambigui (`New York, NY`, `Seattle, WA` → `United States`; codici che coincidono con paesi ISO o province italiane come `IL`, `CO`, `MI`, `PA` restano invariati). Le località multiple (`;`) sono esplose per token in `v_job_locations`.
+
+### Tecnologie
+
+- **Dizionario configurabile (`tech_dictionary`)**: 53 tecnologie con regex delimitate, flag `case_sensitive` e `strip_regex` per i falsi amici. Calibrazione sui dati reali: `Go` ignora gli usi verbali (*Go beyond*, *Go ahead*, *go-to*, *Go/No-Go*), `React`, `Spark` e `Ruby on Rails` sono sensibili alle maiuscole (*react to*, *spark creativity*, *payment rails* esclusi), `Helm` esclude *at the helm*, `GCP` esclude *ICH-GCP* (Good Clinical Practice), `AI / LLM` esclude il titolo giuridico *LLB, LLM*, `Snowflake`/`Salesforce` escludono gli elenchi di clienti (*Customers, including … Salesforce, rely on …*), `Go` esclude *Go-Live* e *Vinted Go*, `SAP` esclude SAP come investitore.
+- **Al massimo 1 match per tecnologia per annuncio**: chiave primaria `(source, source_id, tech_name)` su `job_technologies`.
+
+---
+
+## Sicurezza
+
+- **Container**: immagini fissate per digest, `no-new-privileges`, `pids_limit`, limiti di memoria, log ruotati, porte esposte solo su `127.0.0.1`, nessun segreto nel repository (`.env` ignorato).
+- **Database**: Grafana usa il ruolo `grafana_reader` con solo `SELECT`, `default_transaction_read_only = on`, `statement_timeout = 10s` e `idle_in_transaction_session_timeout = 30s`. Tutte le funzioni sono `SECURITY INVOKER` con `search_path` bloccato; tutte le viste sono `security_invoker = true`.
+- **Dashboard**: ogni variabile è interpolata con `${var:sqlstring}` (escaping SQL di Grafana); la ricerca libera passa da `websearch_to_tsquery`, che non interpreta mai l'input come SQL né come sintassi `tsquery` arbitraria.
+- **Dati**: nessuna riga viene cancellata (rimozioni soft con `removed_at`); le fixture dei test lavorano in transazioni annullate con `ROLLBACK` e nessun dato acquisito è versionato in Git.
+
+## Attribuzione e termini d'uso
+
+Ogni riga della tabella consultabile riporta `source_attribution` (da `ingestion_sources.attribution_text`) e il link diretto all'annuncio originale; il pannello metodologico cita tutte le fonti. Le fonti sono interrogate tramite API/feed pubblici documentati, con `User-Agent` identificativo, richieste condizionali e frequenze conservative; i controlli `HEAD` sono limitati a 15/ora. I dati sono usati a scopo accademico/dimostrativo, non commerciale.
 
 ---
 
 ## Dashboard Grafana
 
-La dashboard **Job Market Analytics** (`uid: job-market-analytics`) è provisionata automaticamente in [`grafana/dashboards/job-market-analytics.json`](grafana/dashboards/job-market-analytics.json) con filtri interattivi (`Fonte`, `Azienda`, `Seniority`, `Stato`, intervallo temporale `Periodo`) e include:
+La dashboard **Job Market Analytics** (`uid: job-market-analytics`) è provisionata automaticamente. Filtri interattivi:
 
-1. Banner informativo su perimetro dati, significato di `first_seen` e metodologia.
+- **`Ricerca`**: testo libero su titolo, azienda e descrizione (`search_tsv @@ websearch_to_tsquery('simple', …)` sull'indice GIN; supporta `"frase esatta"`, `OR`, `-escludi`; un input vuoto o senza termini, es. solo spazi o punteggiatura, non filtra).
+- **`Fonte`**, **`Azienda`**, **`Seniority`**, **`Origine Seniority`** (`api_native` / `title_rule` / `years_regex` / `unclassified`), **`Modalità Lavoro`** (`Remote` / `Hybrid` / `Onsite` / `Non specificato`), **`Stato`** (attivi / tutti / solo rimossi) e intervallo temporale.
+
+Pannelli:
+
+1. Banner su perimetro dati, attribuzione e metodologia.
 2. KPI **Annunci unici acquisiti**, **Nuovi annunci acquisiti oggi**, **Posizioni Junior / Entry**, **Annunci rimossi rilevati**.
-3. **Distribuzione per fonte** e **Distribuzione per Seniority (da titolo)**.
-4. **Andamento giornaliero dei nuovi annunci (`first_seen`)**.
-5. **Titoli professionali più frequenti** (raggruppamento per titolo esatto) e **Posizioni junior più frequenti**.
-6. **Aziende con più annunci** e **Distribuzione geografica (Paesi / Aree normalizzate)**.
-7. **Ranking tecnologie più menzionate** e **Ranking tecnologie negli annunci junior**.
-8. **Tabella consultabile degli annunci** con tecnologie rilevate e link cliccabili originali.
-9. **Tabella stato pipeline & checkpoint persistenti**.
+3. **Distribuzione per fonte**, **Distribuzione per Seniority**, **Andamento giornaliero dei nuovi annunci**.
+4. **Origine della Seniority (cascata deterministica)** e **Modalità di lavoro**.
+5. **Offerte chiuse / rimosse nel tempo (`removed_at`)** e **Pubblicazione originale vs prima acquisizione**.
+6. **Titoli professionali più frequenti** (`GROUP BY title` esatto) e **Posizioni junior più frequenti**.
+7. **Aziende con più annunci** e **Distribuzione geografica (Paesi / Aree)**.
+8. **Ranking tecnologie più menzionate** e **Ranking tecnologie negli annunci junior**.
+9. **Tabella consultabile degli annunci** con attribuzione, seniority e relativa origine, modalità di lavoro, tecnologie e link originali.
+10. **Source Health & Observability**.
+
+---
+
+## Verifica
+
+Gli script in `tests/` girano sullo stack locale avviato (`jobs-db`, `n8n`, `grafana`); ogni fixture sintetica è eseguita in una transazione chiusa con `ROLLBACK`. `verify_calibration.sh` applica prima lo schema idempotente (lo stesso comando del deployment, che ricalcola i valori derivati cambiati) e poi esegue l'audit sul corpus reale in una transazione `READ ONLY`.
+
+```bash
+bash tests/verify_prefactor.sh        # runtime hardening, schema canonico, grafana_reader
+bash tests/verify_jobstream.sh        # pipeline incrementale JobStream e rimozioni
+bash tests/verify_public_feeds.sh     # feed pubblici, 304, sweep scadenze, HEAD, attribuzione
+bash tests/verify_corporate_ats.sh    # snapshot ATS data-driven e riconciliazione
+bash tests/verify_calibration.sh      # cascata seniority, geografia, tecnologie, dashboard
+```
+
+`verify_calibration.sh` applica lo schema in modo idempotente e verifica:
+
+1. la cascata di seniority su casi multilingua, falsi amici, anni `0–1`/`2–4`/`5+`, età minima, durate contrattuali e storia aziendale;
+2. tramite `upsert_job_listings_batch`, la separazione `work_mode`/geografia e i confini delle tecnologie (nessuna fixture resta nel DB);
+3. un **audit in sola lettura sul corpus reale** delle 6 fonti: valori Compute-on-Write allineati al classificatore corrente, **zero ruoli non junior in `Junior / Entry`** (nessun titolo senior e nessun requisito ≥ 3 anni), coerenza tra `seniority_source` e `min_years_experience`, Junior presenti da almeno 3 fonti con ranking tecnologico non vuoto, nessun token di modalità/sede nella geografia, nessun match tecnologico duplicato;
+4. la dashboard: presenza dei filtri, applicazione di tutti i filtri a ogni pannello, esecuzione di tutte le query come `grafana_reader` su 9 combinazioni (ricerca, sintassi websearch, input con forma di injection, `Junior / Entry`, `Remote`, origine seniority, `removed`, `all`), ricerca che restringe davvero i risultati, pannelli Junior popolati e uso dell'indice GIN.
+
+Istantanea sul corpus locale al 29/11/2026 (i valori cambiano a ogni acquisizione; lo script stampa la distribuzione aggiornata per fonte e origine): 1.314 annunci da 7 bacheche / 6 fonti; **61 annunci `Junior / Entry` attivi da tutte e 6 le fonti** (46 `title_rule`, 9 `years_regex`, 6 `api_native`), revisionati manualmente senza ruoli senior o manageriali; 18,7% `Non specificato`; ricerca `python` 1.314 → 194 annunci; 24 query di pannelli/variabili × 9 combinazioni di filtri eseguite come `grafana_reader` senza errori.
 
 ---
 
@@ -100,15 +177,10 @@ La dashboard **Job Market Analytics** (`uid: job-market-analytics`) è provision
 
 ```bash
 docker compose up -d
-```
-
-3. Verifica lo stato dei servizi:
-
-```bash
 docker compose ps
 ```
 
-4. Applicazione idempotente di eventuali modifiche allo schema SQL su DB già avviato:
+3. Applicazione idempotente delle modifiche allo schema SQL su DB già avviato (ricalcola anche i valori derivati che cambiano):
 
 ```bash
 docker exec -i jobs-db psql -v ON_ERROR_STOP=1 -U jobs -d jobs < postgres/init/02-schema.sql
@@ -144,8 +216,10 @@ cp grafana/provisioning/datasources/postgres.yaml.example grafana/provisioning/d
 
 ## Limitazioni tecniche attuali
 
-- **Copertura limitata delle fonti**: gli annunci provengono solo dalla board GitLab su Greenhouse (244 annunci attivi di una singola azienda tech) e dal feed JobStream svedese filtrato per `identified_language = 'en'`, quindi distribuzione aziendale e tecnologica riflettono fortemente questo campione.
-- **Seniority dal solo titolo**: annunci con titoli generici (es. `Backend Engineer`, `Application Engineer`) risultano `Non classificabile` anche se la descrizione indica anni di esperienza; l'analisi delle descrizioni è lasciata fuori per evitare euristiche arbitrarie in questa fase.
-- **Tecnologie negli annunci junior**: nel campione attuale le uniche 2 posizioni esplicitamente junior/student (`Junior Talent Operations Specialist` e `People & Culture Coordinator (P/T Student Role)`) sono ruoli HR/Operations privi di stack tecnico nel testo, quindi il pannello *Ranking tecnologie negli annunci junior* mostra 0 risultati finché non entrano annunci junior tecnici.
-- **Dizionario regex statico**: `tech_dictionary` copre ~53 tecnologie principali con delimitatori espliciti; acronimi ambigui di 2 lettere (es. `AI` generico usato nel boilerplate aziendale, o `R` / `C` isolati) non sono inclusi per evitare falsi positivi.
-- **Database datasource Grafana su volume esistente**: il file `grafana/provisioning/datasources/postgres.yaml.example` non è montato attivamente di default in `compose.yaml` per non sovrascrivere la password già salvata in `grafana_data` (`grafana.db`).
+- **Campione, non mercato**: 3 aziende tech via ATS, un feed governativo svedese filtrato in inglese e 3 bacheche remote/EU; distribuzioni aziendali, geografiche e tecnologiche riflettono queste fonti. Jobicy e Himalayas espongono solo le prime pagine dei rispettivi feed.
+- **Seniority**: la cascata è deterministica ma euristica. Circa il 19% degli annunci resta `Non specificato` (titoli generici come *Account Executive* o *Backend Engineer* senza anni espliciti); frasi come *"5+ years in B2B sales"* senza la parola *experience* non sono estratte per non confondere requisiti e storia aziendale. La soglia `0–1` anni → Junior classifica come entry-level anche ruoli come *SDR* con *1–3 years*. I livelli nativi Director/Manager delle fonti sono ignorati.
+- **Geografia**: `country_or_area` normalizza alias, codici USA e token di modalità, ma non mappa le città sul paese (`London`, `Amsterdam` restano città); i codici di stato USA che coincidono con codici paese o province (`IL`, `CO`, `DE`, `IN`, `MI`, `PA`, …) restano invariati anche quando indicano davvero uno stato USA.
+- **Tecnologie**: dizionario statico di 53 voci; parole ambigue sono mitigate con `case_sensitive`/`strip_regex` calibrati sui dati attuali ma nuove formulazioni possono richiedere nuove regole (es. menzioni di `SAP` come azienda). Linguaggi con nomi di una lettera (`R`, `C`) e il generico `AI` non sono nel dizionario per evitare falsi positivi.
+- **Ricerca**: configurazione `simple` (nessuno stemming, multilingua neutra): `engineer` non trova `engineering`.
+- **Chiusure**: Jobicy e Arbeitnow non segnalano le chiusure; i controlli `HEAD` (15/ora, ogni 24 h) le rilevano con ritardo.
+- **Datasource Grafana su volume esistente**: `postgres.yaml.example` non è montato di default per non sovrascrivere la password già salvata in `grafana_data`.

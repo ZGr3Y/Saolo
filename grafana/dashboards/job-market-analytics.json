@@ -107,7 +107,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Annunci unici\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen);",
+          "rawSql": "SELECT COUNT(*) AS \"Annunci unici\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen);",
           "refId": "A"
         }
       ],
@@ -174,7 +174,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Nuovi oggi\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND (first_seen AT TIME ZONE 'Europe/Rome')::date = (NOW() AT TIME ZONE 'Europe/Rome')::date;",
+          "rawSql": "SELECT COUNT(*) AS \"Nuovi oggi\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND (first_seen AT TIME ZONE 'Europe/Rome')::date = (NOW() AT TIME ZONE 'Europe/Rome')::date;",
           "refId": "A"
         }
       ],
@@ -241,7 +241,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Junior / Entry\"\nFROM v_job_listings_enriched\nWHERE seniority = 'Junior / Entry'\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen);",
+          "rawSql": "SELECT COUNT(*) AS \"Junior / Entry\"\nFROM v_job_listings_enriched\nWHERE seniority = 'Junior / Entry'\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen);",
           "refId": "A"
         }
       ],
@@ -308,7 +308,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Rimossi\"\nFROM v_job_listings_enriched\nWHERE removed IS TRUE\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND $__timeFilter(first_seen);",
+          "rawSql": "SELECT COUNT(*) AS \"Rimossi\"\nFROM v_job_listings_enriched\nWHERE removed IS TRUE\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND $__timeFilter(first_seen);",
           "refId": "A"
         }
       ],
@@ -381,7 +381,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT source AS \"Fonte\", COUNT(*) AS \"Annunci\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY source\nORDER BY \"Annunci\" DESC;",
+          "rawSql": "SELECT source AS \"Fonte\", COUNT(*) AS \"Annunci\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY source\nORDER BY \"Annunci\" DESC;",
           "refId": "A"
         }
       ],
@@ -453,11 +453,11 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT seniority AS \"Seniority\", COUNT(*) AS \"Annunci\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY seniority\nORDER BY \"Annunci\" DESC;",
+          "rawSql": "SELECT seniority AS \"Seniority\", COUNT(*) AS \"Annunci\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY seniority\nORDER BY \"Annunci\" DESC;",
           "refId": "A"
         }
       ],
-      "title": "Distribuzione per Seniority (da titolo)",
+      "title": "Distribuzione per Seniority",
       "type": "piechart"
     },
     {
@@ -550,12 +550,156 @@
           "editorMode": "code",
           "format": "time_series",
           "rawQuery": true,
-          "rawSql": "SELECT\n  date_trunc('day', first_seen AT TIME ZONE 'Europe/Rome') AT TIME ZONE 'Europe/Rome' AS time,\n  source AS metric,\n  COUNT(*) AS value\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY 1, 2\nORDER BY 1, 2;",
+          "rawSql": "SELECT\n  date_trunc('day', first_seen AT TIME ZONE 'Europe/Rome') AT TIME ZONE 'Europe/Rome' AS time,\n  source AS metric,\n  COUNT(*) AS value\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY 1, 2\nORDER BY 1, 2;",
           "refId": "A"
         }
       ],
       "title": "Andamento giornaliero dei nuovi annunci (first_seen)",
       "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "eg5o2qjmpr18ge"
+      },
+      "description": "Provenienza della classificazione: api_native (campo strutturato della fonte), title_rule (regole multilingua sul titolo), years_regex (anni minimi richiesti nella descrizione), unclassified.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            }
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 15
+      },
+      "id": 18,
+      "options": {
+        "displayLabels": [
+          "percent"
+        ],
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "values": [
+            "value",
+            "percent"
+          ]
+        },
+        "pieType": "donut",
+        "reduceOptions": {
+          "calcs": [],
+          "fields": "",
+          "values": true
+        },
+        "sort": "desc",
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "single",
+          "sort": "none"
+        }
+      },
+      "pluginVersion": "13.3.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "eg5o2qjmpr18ge"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT seniority_source AS \"Origine Seniority\", COUNT(*) AS \"Annunci\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY seniority_source\nORDER BY \"Annunci\" DESC;",
+          "refId": "A"
+        }
+      ],
+      "title": "Origine della Seniority (cascata deterministica)",
+      "type": "piechart"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "eg5o2qjmpr18ge"
+      },
+      "description": "Remote / Hybrid / Onsite da campo nativo della fonte o da località/titolo; separata dalla geografia.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            }
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 15
+      },
+      "id": 19,
+      "options": {
+        "displayLabels": [
+          "percent"
+        ],
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "values": [
+            "value",
+            "percent"
+          ]
+        },
+        "pieType": "donut",
+        "reduceOptions": {
+          "calcs": [],
+          "fields": "",
+          "values": true
+        },
+        "sort": "desc",
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "single",
+          "sort": "none"
+        }
+      },
+      "pluginVersion": "13.3.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "eg5o2qjmpr18ge"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT work_mode AS \"Modalità Lavoro\", COUNT(*) AS \"Annunci\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY work_mode\nORDER BY \"Annunci\" DESC;",
+          "refId": "A"
+        }
+      ],
+      "title": "Modalità di lavoro",
+      "type": "piechart"
     },
     {
       "datasource": {
@@ -620,7 +764,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 15
+        "y": 23
       },
       "id": 16,
       "options": {
@@ -648,7 +792,7 @@
           "editorMode": "code",
           "format": "time_series",
           "rawQuery": true,
-          "rawSql": "SELECT\n  date_trunc('day', removed_at AT TIME ZONE 'Europe/Rome') AT TIME ZONE 'Europe/Rome' AS time,\n  source AS metric,\n  COUNT(*) AS value\nFROM v_job_listings_enriched\nWHERE removed IS TRUE\n  AND removed_at IS NOT NULL\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND $__timeFilter(removed_at)\nGROUP BY 1, 2\nORDER BY 1, 2;",
+          "rawSql": "SELECT\n  date_trunc('day', removed_at AT TIME ZONE 'Europe/Rome') AT TIME ZONE 'Europe/Rome' AS time,\n  source AS metric,\n  COUNT(*) AS value\nFROM v_job_listings_enriched\nWHERE removed IS TRUE\n  AND removed_at IS NOT NULL\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND $__timeFilter(removed_at)\nGROUP BY 1, 2\nORDER BY 1, 2;",
           "refId": "A"
         }
       ],
@@ -718,7 +862,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 15
+        "y": 23
       },
       "id": 17,
       "options": {
@@ -746,7 +890,7 @@
           "editorMode": "code",
           "format": "time_series",
           "rawQuery": true,
-          "rawSql": "WITH filtered AS (\n  SELECT\n    first_seen,\n    published_at\n  FROM v_job_listings_enriched\n  WHERE source IN (${source:sqlstring})\n    AND company IN (${company:sqlstring})\n    AND seniority IN (${seniority:sqlstring})\n    AND (\n      ${status:sqlstring} = 'all'\n      OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n      OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n    )\n)\nSELECT\n  date_trunc('day', first_seen AT TIME ZONE 'Europe/Rome') AT TIME ZONE 'Europe/Rome' AS time,\n  'Prima acquisizione (first_seen)' AS metric,\n  COUNT(*) AS value\nFROM filtered\nWHERE $__timeFilter(first_seen)\nGROUP BY 1\nUNION ALL\nSELECT\n  date_trunc('day', published_at AT TIME ZONE 'Europe/Rome') AT TIME ZONE 'Europe/Rome' AS time,\n  'Pubblicazione originale (published_at)' AS metric,\n  COUNT(*) AS value\nFROM filtered\nWHERE published_at IS NOT NULL\n  AND $__timeFilter(published_at)\nGROUP BY 1\nORDER BY 1, 2;",
+          "rawSql": "WITH filtered AS (\n  SELECT\n    first_seen,\n    published_at\n  FROM v_job_listings_enriched\n  WHERE source IN (${source:sqlstring})\n    AND company IN (${company:sqlstring})\n    AND seniority IN (${seniority:sqlstring})\n    AND seniority_source IN (${seniority_source:sqlstring})\n    AND work_mode IN (${work_mode:sqlstring})\n    AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n    AND (\n      ${status:sqlstring} = 'all'\n      OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n      OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n    )\n)\nSELECT\n  date_trunc('day', first_seen AT TIME ZONE 'Europe/Rome') AT TIME ZONE 'Europe/Rome' AS time,\n  'Prima acquisizione (first_seen)' AS metric,\n  COUNT(*) AS value\nFROM filtered\nWHERE $__timeFilter(first_seen)\nGROUP BY 1\nUNION ALL\nSELECT\n  date_trunc('day', published_at AT TIME ZONE 'Europe/Rome') AT TIME ZONE 'Europe/Rome' AS time,\n  'Pubblicazione originale (published_at)' AS metric,\n  COUNT(*) AS value\nFROM filtered\nWHERE published_at IS NOT NULL\n  AND $__timeFilter(published_at)\nGROUP BY 1\nORDER BY 1, 2;",
           "refId": "A"
         }
       ],
@@ -794,7 +938,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 23
+        "y": 31
       },
       "id": 8,
       "options": {
@@ -830,7 +974,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT title, COUNT(*) AS total\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY title\nORDER BY total DESC, title ASC\nLIMIT 15;",
+          "rawSql": "SELECT title, COUNT(*) AS total\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY title\nORDER BY total DESC, title ASC\nLIMIT 15;",
           "refId": "A"
         }
       ],
@@ -880,7 +1024,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 23
+        "y": 31
       },
       "id": 9,
       "options": {
@@ -916,7 +1060,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT title, COUNT(*) AS total\nFROM v_job_listings_enriched\nWHERE seniority = 'Junior / Entry'\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY title\nORDER BY total DESC, title ASC\nLIMIT 15;",
+          "rawSql": "SELECT title, COUNT(*) AS total\nFROM v_job_listings_enriched\nWHERE seniority = 'Junior / Entry'\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY title\nORDER BY total DESC, title ASC\nLIMIT 15;",
           "refId": "A"
         }
       ],
@@ -965,7 +1109,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 32
+        "y": 40
       },
       "id": 10,
       "options": {
@@ -1001,7 +1145,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT company, COUNT(*) AS total\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY company\nORDER BY total DESC, company ASC\nLIMIT 15;",
+          "rawSql": "SELECT company, COUNT(*) AS total\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY company\nORDER BY total DESC, company ASC\nLIMIT 15;",
           "refId": "A"
         }
       ],
@@ -1050,7 +1194,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 32
+        "y": 40
       },
       "id": 11,
       "options": {
@@ -1086,7 +1230,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT country_or_area, COUNT(DISTINCT (source, source_id)) AS total\nFROM v_job_locations\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY country_or_area\nORDER BY total DESC, country_or_area ASC\nLIMIT 20;",
+          "rawSql": "SELECT country_or_area, COUNT(DISTINCT (source, source_id)) AS total\nFROM v_job_locations\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY country_or_area\nORDER BY total DESC, country_or_area ASC\nLIMIT 20;",
           "refId": "A"
         }
       ],
@@ -1135,7 +1279,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 41
+        "y": 49
       },
       "id": 12,
       "options": {
@@ -1171,7 +1315,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT tech_name, COUNT(DISTINCT (source, source_id)) AS total\nFROM v_job_technologies\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY tech_name\nORDER BY total DESC, tech_name ASC\nLIMIT 20;",
+          "rawSql": "SELECT tech_name, COUNT(DISTINCT (source, source_id)) AS total\nFROM v_job_technologies\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY tech_name\nORDER BY total DESC, tech_name ASC\nLIMIT 20;",
           "refId": "A"
         }
       ],
@@ -1221,7 +1365,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 41
+        "y": 49
       },
       "id": 13,
       "options": {
@@ -1257,7 +1401,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT tech_name, COUNT(DISTINCT (source, source_id)) AS total\nFROM v_job_technologies\nWHERE seniority = 'Junior / Entry'\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY tech_name\nORDER BY total DESC, tech_name ASC\nLIMIT 20;",
+          "rawSql": "SELECT tech_name, COUNT(DISTINCT (source, source_id)) AS total\nFROM v_job_technologies\nWHERE seniority = 'Junior / Entry'\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY tech_name\nORDER BY total DESC, tech_name ASC\nLIMIT 20;",
           "refId": "A"
         }
       ],
@@ -1382,7 +1526,7 @@
         "h": 11,
         "w": 24,
         "x": 0,
-        "y": 50
+        "y": 58
       },
       "id": 14,
       "options": {
@@ -1413,7 +1557,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT\n  title AS \"Titolo\",\n  company AS \"Azienda\",\n  source_attribution AS \"Attribuzione Fonte\",\n  source AS \"Fonte\",\n  seniority AS \"Seniority\",\n  location AS \"Località\",\n  technologies AS \"Tecnologie\",\n  published_at AS \"Pubblicato\",\n  first_seen AS \"First Seen\",\n  removed AS \"Rimosso\",\n  removed_at AS \"Rimosso il\",\n  url AS \"Link\"\nFROM v_job_listings_table\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nORDER BY first_seen DESC, title ASC\nLIMIT 500;",
+          "rawSql": "SELECT\n  title AS \"Titolo\",\n  company AS \"Azienda\",\n  source_attribution AS \"Attribuzione Fonte\",\n  source AS \"Fonte\",\n  seniority AS \"Seniority\",\n  seniority_source AS \"Origine Seniority\",\n  work_mode AS \"Modalità Lavoro\",\n  location AS \"Località\",\n  technologies AS \"Tecnologie\",\n  published_at AS \"Pubblicato\",\n  first_seen AS \"First Seen\",\n  removed AS \"Rimosso\",\n  removed_at AS \"Rimosso il\",\n  url AS \"Link\"\nFROM v_job_listings_table\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nORDER BY first_seen DESC, title ASC\nLIMIT 500;",
           "refId": "A"
         }
       ],
@@ -1443,7 +1587,7 @@
         "h": 7,
         "w": 24,
         "x": 0,
-        "y": 61
+        "y": 69
       },
       "id": 15,
       "options": {
@@ -1482,6 +1626,25 @@
   ],
   "templating": {
     "list": [
+      {
+        "current": {
+          "text": "",
+          "value": ""
+        },
+        "description": "Ricerca full-text su titolo, azienda e descrizione (sintassi websearch: \"frase esatta\", OR, -escludi). Vuoto = nessun filtro.",
+        "hide": 0,
+        "label": "Ricerca",
+        "name": "search",
+        "options": [
+          {
+            "selected": true,
+            "text": "",
+            "value": ""
+          }
+        ],
+        "query": "",
+        "type": "textbox"
+      },
       {
         "current": {
           "selected": true,
@@ -1555,6 +1718,58 @@
         "name": "seniority",
         "options": [],
         "query": "SELECT DISTINCT seniority FROM v_job_listings_enriched ORDER BY seniority;",
+        "refresh": 1,
+        "regex": "",
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "eg5o2qjmpr18ge"
+        },
+        "definition": "SELECT DISTINCT seniority_source FROM v_job_listings_enriched ORDER BY seniority_source;",
+        "includeAll": true,
+        "label": "Origine Seniority",
+        "multi": true,
+        "name": "seniority_source",
+        "options": [],
+        "query": "SELECT DISTINCT seniority_source FROM v_job_listings_enriched ORDER BY seniority_source;",
+        "refresh": 1,
+        "regex": "",
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "eg5o2qjmpr18ge"
+        },
+        "definition": "SELECT DISTINCT work_mode FROM v_job_listings_enriched ORDER BY work_mode;",
+        "includeAll": true,
+        "label": "Modalità Lavoro",
+        "multi": true,
+        "name": "work_mode",
+        "options": [],
+        "query": "SELECT DISTINCT work_mode FROM v_job_listings_enriched ORDER BY work_mode;",
         "refresh": 1,
         "regex": "",
         "sort": 1,

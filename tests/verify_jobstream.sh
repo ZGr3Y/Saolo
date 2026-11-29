@@ -393,6 +393,9 @@ def substitute(sql, status_val):
     s = s.replace("${source:sqlstring}", "'greenhouse','jobstream'")
     s = s.replace("${company:sqlstring}", "'GitLab','O''Reilly'")
     s = s.replace("${seniority:sqlstring}", "'Senior','Junior / Entry','Mid / Intermediate','Non specificato'")
+    s = s.replace("${seniority_source:sqlstring}", "'api_native','title_rule','years_regex','unclassified'")
+    s = s.replace("${work_mode:sqlstring}", "'Remote','Hybrid','Onsite','Non specificato'")
+    s = s.replace("${search:sqlstring}", "''")
     s = s.replace("${status:sqlstring}", sqlstr(status_val))
     s = re.sub(r"\$__timeFilter\(([^)]+)\)", r"\1 >= NOW() - INTERVAL '90 days'", s)
     return s

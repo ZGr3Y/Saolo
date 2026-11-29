@@ -298,6 +298,7 @@ AS $$
 DECLARE
     v_probe TEXT;
 BEGIN
+    -- An explicit source field wins; otherwise probe location + title (EN/DE/FR markers).
     FOREACH v_probe IN ARRAY ARRAY[
         BTRIM(COALESCE(p_raw_work_mode, '')),
         COALESCE(p_location, '') || ' ' || COALESCE(p_title, '')
@@ -305,11 +306,11 @@ BEGIN
     LOOP
         IF v_probe = '' THEN
             CONTINUE;
-        ELSIF v_probe ~* '\mhybrid\M' THEN
+        ELSIF v_probe ~* '\m(hybrid|hybride)\M' THEN
             RETURN 'Hybrid';
-        ELSIF v_probe ~* '\m(remote|work from home|wfh|distributed|anywhere)\M' THEN
+        ELSIF v_probe ~* '\m(remote|work from home|wfh|distributed|anywhere|home[- ]?office|telework|telearbeit|t[ée]l[ée]travail|distans)\M' THEN
             RETURN 'Remote';
-        ELSIF v_probe ~* '\m(on[- ]?site|in[- ]?office|in[- ]?person)\M' THEN
+        ELSIF v_probe ~* '\m(on[- ]?site|in[- ]?office|in[- ]?person|vor ort|sur site|pr[ée]sentiel)\M' THEN
             RETURN 'Onsite';
         END IF;
     END LOOP;
@@ -330,15 +331,28 @@ SECURITY INVOKER
 SET search_path = public, pg_temp
 AS $$
 DECLARE
-    v_first TEXT;
+    -- Work-mode vocabulary that must never surface as geography.
+    c_mode CONSTANT TEXT := '(fully remote|remote|hybrid|hybride|on[- ]?site|in[- ]?office|in[- ]?person|home[- ]?office|work from home|wfh|distributed|telework|telearbeit|t[ée]l[ée]travail|vor ort|sur site|pr[ée]sentiel|distans)';
     v_clean TEXT;
 BEGIN
-    v_first := BTRIM(split_part(BTRIM(COALESCE(p_location, '')), ';', 1));
+    v_clean := BTRIM(split_part(BTRIM(COALESCE(p_location, '')), ';', 1));
 
-    -- Strip work-mode prefixes/suffixes so geography stays separate from work_mode.
-    v_clean := BTRIM(regexp_replace(v_first, '^\s*(remote|hybrid|on[- ]?site)\s*[,/\-:]?\s*', '', 'i'));
-    v_clean := BTRIM(regexp_replace(v_clean, '\s*[\(\[]?\s*(remote|hybrid|on[- ]?site)\s*[\)\]]?\s*$', '', 'i'));
-    v_clean := BTRIM(v_clean, ' ,;-/');
+    -- "London I UK" / "Paris | France" separators read as commas.
+    v_clean := regexp_replace(v_clean, '\s+[I|]\s+', ', ', 'g');
+    -- "London or remote within the UK" -> "London".
+    v_clean := regexp_replace(v_clean, '\s+(or|and|/)\s+' || c_mode || '\M.*$', '', 'i');
+    -- Leading work-mode tokens: "Remote, Poland", "Remote job", "Remote - Europe", "Anywhere in France".
+    v_clean := regexp_replace(
+        v_clean,
+        '^\s*' || c_mode || '\M(\s+(job|position|role|first))?(\s+(in|within|from|based in))?\s*[,/:|–-]?\s*',
+        '', 'i');
+    v_clean := regexp_replace(v_clean, '^\s*anywhere\s+(in|within)\s+', '', 'i');
+    -- Trailing work-mode tokens: "France (Remote)", "Eindhoven (hybrid)", "London, UK Remote".
+    v_clean := regexp_replace(v_clean, '\s*[\(\[]?\s*\m' || c_mode || '(\s+(job|position|role))?\s*[\)\]]?\s*$', '', 'i');
+    -- Site and timezone qualifiers: "Munich Office", "Oxford HQ", "Europe Timezone".
+    v_clean := regexp_replace(v_clean, '\s+(office|hq|headquarters|campus)\s*$', '', 'i');
+    v_clean := regexp_replace(v_clean, '\s+time\s*zones?\s*$', '', 'i');
+    v_clean := BTRIM(v_clean, ' ,;-/|–');
 
     IF v_clean = '' THEN
         RETURN CASE WHEN p_source = 'jobstream' THEN 'Sweden' ELSE 'Non specificata' END;
@@ -348,7 +362,11 @@ BEGIN
         v_clean := BTRIM(substring(v_clean FROM '^.+,\s*([^,]+)$'));
     END IF;
 
-    IF v_clean ~* '^(us|usa|u\.s\.a?\.)$' THEN
+    -- "New York, NY" / "San Francisco, CA": US state codes, excluding those that collide with
+    -- ISO country codes or Italian provinces (IL, CO, DE, IN, MI, PA, MT, ...), which stay as-is.
+    IF v_clean ~ '^(AK|AZ|CA|DC|FL|HI|IA|KS|KY|MO|NV|NH|NJ|NM|NY|ND|OH|OK|OR|RI|TX|UT|VT|WA|WV|WI|WY)$' THEN
+        RETURN 'United States';
+    ELSIF v_clean ~* '^(us|usa|u\.s\.a?\.)$' THEN
         RETURN 'United States';
     ELSIF v_clean ~* '^(uk|u\.k\.)$' THEN
         RETURN 'United Kingdom';
@@ -360,6 +378,10 @@ BEGIN
         RETURN 'Switzerland';
     ELSIF v_clean ~* '^(at|österreich)$' THEN
         RETURN 'Austria';
+    ELSIF v_clean ~* '^(uae|u\.a\.e\.)$' THEN
+        RETURN 'United Arab Emirates';
+    ELSIF v_clean ~* '^ksa$' THEN
+        RETURN 'Saudi Arabia';
     ELSIF v_clean ~* '^(worldwide|anywhere|global)$' THEN
         RETURN 'Worldwide';
     ELSIF p_source = 'jobstream' THEN
@@ -379,57 +401,83 @@ SECURITY INVOKER
 SET search_path = public, pg_temp
 AS $$
 DECLARE
-    v_sanitized TEXT;
+    -- Each pattern captures the lower bound of one stated experience requirement
+    -- ("3-5 years of experience" -> 3). English, German, French, Swedish and Italian phrasings.
+    c_patterns CONSTANT TEXT[] := ARRAY[
+        -- "5+ years of (relevant/hands-on ...) experience", "10 years' project controls experience"
+        '(?:^|[^[:alnum:]_])(\d{1,2})\s*(?:\+|(?:-|–|to)\s*\d{1,2}\s*\+?)?\s*years?''?\s+(?:of\s+)?(?:[[:alnum:]_/+&-]+\s+){0,4}experience(?:\M|$)',
+        -- "Experience: 3+ years", "experience (4+ years)", "experience (e.g., 7+ years)"
+        'experience\s*[:(–-]\s*(?:e\.g\.,?\s*|ca\.?\s*|min(?:imum)?\.?\s*|at least\s*)?(\d{1,2})\s*(?:\+|(?:-|–|to)\s*\d{1,2}\s*\+?)?\s*years?\M',
+        -- "mindestens 2 Jahre Berufserfahrung", "1–2 Jahre Erfahrung im Vertrieb"
+        '(?:^|[^[:alnum:]_])(\d{1,2})\s*(?:\+|(?:-|–|bis)\s*\d{1,2})?\s*jahre?n?\s+(?:[[:alnum:]_/+&-]+\s+){0,3}(?:berufserfahrung|erfahrung|praxiserfahrung|berufspraxis)',
+        -- "Mind. Erfahrung 5 Jahre"
+        'erfahrung\s*:?\s*(?:von\s+)?(?:mind(?:\.|estens)?\s*)?(\d{1,2})\s*\+?\s*jahre',
+        -- "1 à 2 ans d'expérience"
+        '(?:^|[^[:alnum:]_])(\d{1,2})\s*(?:(?:-|–|à|a)\s*\d{1,2})?\s*ans?\s+(?:minimum\s+)?d''\s*exp[ée]rience',
+        -- "une expérience (en modélisme) d'au moins 7 ans"
+        'exp[ée]rience\s+(?:[[:alnum:]_/-]+\s+){0,3}(?:d''au moins|de|minimum)\s+(\d{1,2})\s*ans\M',
+        -- "3 års erfarenhet", "2-4 års arbetslivserfarenhet"
+        '(?:^|[^[:alnum:]_])(\d{1,2})\s*(?:(?:-|–)\s*\d{1,2})?\s*års?\s+(?:[[:alnum:]_/+&-]+\s+){0,2}(?:erfarenhet|arbetslivserfarenhet|yrkeserfarenhet)',
+        -- "3 anni di esperienza"
+        '(?:^|[^[:alnum:]_])(\d{1,2})\s*(?:(?:-|–)\s*\d{1,2})?\s*anni\s+(?:di\s+)?esperienza'
+    ];
+    v_text TEXT;
+    v_pattern TEXT;
     v_match TEXT[];
     v_years INTEGER;
-    v_min INTEGER := NULL;
+    v_max INTEGER := NULL;
 BEGIN
     IF p_clean_desc IS NULL OR BTRIM(p_clean_desc) = '' THEN
         RETURN NULL;
     END IF;
 
-    -- Strip company age/history, minimum legal age, and contract duration phrases
-    -- without stripping valid candidate experience phrases like "more than 5 years of experience".
-    v_sanitized := regexp_replace(
-        p_clean_desc,
-        '\m(?:founded|established|in business|operating|serving|in operation|company history)\s+(?:for\s+)?(?:over\s+|more than\s+)?\d{1,3}\+?\s+years?\M',
-        ' ',
-        'gi'
-    );
-    v_sanitized := regexp_replace(
-        v_sanitized,
-        '\m(?:at least\s+)?\d{1,3}\+?\s+years?\s+(?:ago|in business|of history|of age|old)\M',
-        ' ',
-        'gi'
-    );
-    v_sanitized := regexp_replace(
-        v_sanitized,
-        '\m\d{1,2}[- ]+years?\s+(?:contract|fixed[- ]?term|program|programme|degree|warranty|lease|vesting)\M',
-        ' ',
-        'gi'
-    );
+    v_text := replace(p_clean_desc, '’', '''');
+
+    -- Strip company age/history, minimum legal age and contract/programme durations
+    -- without stripping candidate requirements like "more than 5 years of experience".
+    v_text := regexp_replace(
+        v_text,
+        '\m(?:founded|established|in business|operating|serving|in operation|company history)\s+(?:for\s+)?(?:over\s+|more than\s+|nearly\s+|almost\s+)?\d{1,3}\+?\s+years?\M',
+        ' ', 'gi');
+    v_text := regexp_replace(
+        v_text,
+        '\m(?:at least\s+)?\d{1,3}\+?\s+years?\s+(?:ago|in business|of history|of age|old|or older|or over|and over)\M',
+        ' ', 'gi');
+    v_text := regexp_replace(
+        v_text,
+        '\m(?:we|our\s+[[:alpha:]]+|the company|the firm|the group)\s+(?:have|has|bring|brings|boast|boasts)\s+(?:over\s+|more than\s+|nearly\s+|almost\s+)?\d{1,3}\+?\s+years?\M',
+        ' ', 'gi');
+    v_text := regexp_replace(
+        v_text,
+        '\m(?:with|for|boasting|bringing)\s+(?:over|more than|nearly|almost)\s+\d{2,3}\+?\s+years?\M',
+        ' ', 'gi');
+    v_text := regexp_replace(v_text, '\mup to\s+\d{1,3}\+?\s+years?\M', ' ', 'gi');
+    v_text := regexp_replace(
+        v_text,
+        '\m\d{1,2}[- ]+years?\s+(?:contract|fixed[- ]?term|program|programme|degree|warranty|lease|vesting|apprenticeship|course)\M',
+        ' ', 'gi');
+
+    -- When a listing states several requirements ("5+ years overall; 1+ year with Kubernetes")
+    -- the binding minimum is the largest stated lower bound.
+    FOREACH v_pattern IN ARRAY c_patterns LOOP
+        FOR v_match IN SELECT regexp_matches(v_text, v_pattern, 'gi') LOOP
+            v_years := v_match[1]::INTEGER;
+            IF v_years BETWEEN 0 AND 30 AND (v_max IS NULL OR v_years > v_max) THEN
+                v_max := v_years;
+            END IF;
+        END LOOP;
+    END LOOP;
+
+    IF v_max IS NOT NULL THEN
+        RETURN v_max::SMALLINT;
+    END IF;
 
     -- Explicit no-prior-experience phrases map to 0 years.
-    IF v_sanitized ~* '\m(no prior experience|no experience required|0\s*(?:-|to|–)\s*1\s*years?\s+(?:of\s+)?experience|0\s*years?\s+(?:of\s+)?experience)\M' THEN
+    IF v_text ~* '\m(no (?:prior |previous |professional )?experience (?:is )?(?:required|needed|necessary)|no prior experience|keine (?:berufs)?erfahrung (?:erforderlich|notwendig|nötig)|berufseinsteiger\w*|sans expérience|débutant(?:e)?s? accepté|ingen (?:tidigare )?erfarenhet)' THEN
         RETURN 0;
     END IF;
 
-    FOR v_match IN
-        SELECT regexp_matches(
-            v_sanitized,
-            '(?:^|[^[:alnum:]_])(?:(?:minimum|at least)\s+(?:of\s+)?)?(\d{1,2})\s*(?:\+|(?:-|–|to)\s*\d{1,2})?\s*years?\s+(?:of\s+)?(?:[[:alnum:]_/+&-]+\s+){0,4}experience(?:\M|$)',
-            'gi'
-        )
-    LOOP
-        v_years := v_match[1]::INTEGER;
-        IF v_years BETWEEN 0 AND 30 THEN
-            IF v_min IS NULL OR v_years < v_min THEN
-                v_min := v_years;
-            END IF;
-        END IF;
-    END LOOP;
-
-    RETURN v_min::SMALLINT;
+    RETURN NULL;
 END;
 $$;
 
@@ -451,37 +499,52 @@ SECURITY INVOKER
 SET search_path = public, pg_temp
 AS $$
 DECLARE
-    v_title TEXT := BTRIM(COALESCE(p_title, ''));
+    -- Explicit higher-seniority words: they always veto a Junior classification.
+    c_senior_override CONSTANT TEXT := '\m(senior|sr|staff|principal|director|vp|vice president|chief|head)\M';
+    -- Unambiguous entry-level role nouns (multilingual): they win over role words like "Manager".
+    c_entry_strong CONSTANT TEXT := '\m(intern|interns|internship|working student|werkstudent\w*|(pflicht)?praktik(um|ant\w*)|apprentice|apprenticeship|ausbildung|azubi|stagiaire|stage|stagista|tirocinio|alternance|alternant\w*|trainee|traineeship)\M';
+    -- Entry-level qualifiers: also vetoed by "Lead".
+    c_entry_weak CONSTANT TEXT := '\m(junior|jr|graduate|grad|new grad|entry[- ]?level|early[- ]career|student)\M';
+    c_manager CONSTANT TEXT := '\m(director|directeur|directrice|head|vp|vice president|chief|manager|mgr|\w*leiter|\w*leiterin|leitung|responsable)\M';
+    c_lead CONSTANT TEXT := '\m(staff|principal|lead|leitende\w*)\M';
+    c_senior CONSTANT TEXT := '\m(senior|sr)\M';
+    c_mid CONSTANT TEXT := '\m(intermediate|mid[- ]?level|midweight|medior)\M';
+    v_title TEXT := LOWER(BTRIM(COALESCE(p_title, '')));
     v_raw TEXT := LOWER(BTRIM(COALESCE(p_raw_seniority, '')));
-    v_clean_title TEXT;
+    v_clean TEXT;
     v_years SMALLINT;
+    v_native_junior_vetoed BOOLEAN;
 BEGIN
     v_years := extract_min_years_experience(p_clean_desc);
+    -- A native "entry" signal is only trusted when the title does not say otherwise: explicit
+    -- senior words, or a manager role without an entry-level noun ("Project Manager" tagged
+    -- Entry-level), fall through to the title rules.
+    v_native_junior_vetoed := v_title ~ c_senior_override
+        OR (v_title ~ c_manager AND v_title !~ c_entry_strong);
     min_years_experience := v_years;
 
-    -- Tier 1: api_native structured metadata (ignore generic placeholders like 'any').
+    -- Tier 1: api_native structured metadata. Generic placeholders ('any') are ignored, and
+    -- native manager/director/exec levels are not trusted: the live audit showed Jobicy tagging
+    -- individual contributors (Account Executive, LLM Engineer) as "Director".
     IF v_raw <> '' AND v_raw NOT IN ('any', 'all', 'not specified', 'none', 'n/a', 'unknown') THEN
         IF v_raw ~ '\m(junior|entry|intern|internship|graduate|trainee|apprentice|student|early career)\M' THEN
-            seniority := 'Junior / Entry';
-            seniority_source := 'api_native';
-            RETURN NEXT;
-            RETURN;
-        ELSIF v_raw ~ '\m(manager|director|vp|vice president|exec|executive|head|chief|c-level)\M' THEN
-            seniority := 'Manager / Director / Exec';
-            seniority_source := 'api_native';
-            RETURN NEXT;
-            RETURN;
+            IF NOT v_native_junior_vetoed THEN
+                seniority := 'Junior / Entry';
+                seniority_source := 'api_native';
+                RETURN NEXT;
+                RETURN;
+            END IF;
         ELSIF v_raw ~ '\m(staff|principal|lead)\M' THEN
             seniority := 'Staff / Principal / Lead';
             seniority_source := 'api_native';
             RETURN NEXT;
             RETURN;
-        ELSIF v_raw ~ '\m(senior|sr\.?)\M' THEN
+        ELSIF v_raw ~ '\m(senior|sr)\M' THEN
             seniority := 'Senior';
             seniority_source := 'api_native';
             RETURN NEXT;
             RETURN;
-        ELSIF v_raw ~ '\m(mid|mid[- ]?level|intermediate|medior|middle)\M' THEN
+        ELSIF v_raw ~ '\m(mid|mid[- ]?level|midweight|intermediate|medior|middle)\M' THEN
             seniority := 'Mid / Intermediate';
             seniority_source := 'api_native';
             RETURN NEXT;
@@ -489,51 +552,57 @@ BEGIN
         END IF;
     END IF;
 
-    IF p_experience_required IS FALSE THEN
+    IF p_experience_required IS FALSE AND NOT v_native_junior_vetoed THEN
         seniority := 'Junior / Entry';
         seniority_source := 'api_native';
         RETURN NEXT;
         RETURN;
     END IF;
 
-    -- Tier 2: title_rule (strip known false friends before matching).
-    v_clean_title := regexp_replace(
-        v_title,
-        '\m(associate\s+(?:general\s+)?counsel|associate\s+director|executive\s+assistant|mid[- ]?market|junior\s+achievement|postgraduate)\M',
-        ' ',
-        'gi'
-    );
+    -- Tier 2: title_rule. Neutralise false friends first so they can never read as entry-level.
+    v_clean := v_title;
+    v_clean := regexp_replace(v_clean, '\m(executive|personal|administrative)\s+assistant\M.*$', ' assistant ', 'g');
+    v_clean := regexp_replace(v_clean, '\massociate\s+(general\s+)?counsel\M', ' counsel ', 'g');
+    v_clean := regexp_replace(v_clean, '\mmid[- ]?market\M', ' ', 'g');
+    v_clean := regexp_replace(v_clean, '\mpost[- ]?graduate\M', ' ', 'g');
+    v_clean := regexp_replace(v_clean, '\mjunior\s+achievement\M', ' ', 'g');
+    v_clean := regexp_replace(v_clean, '\m(early|late|growth|seed|multi|next|final|later|mid)[- ]stage\M', ' ', 'g');
+    v_clean := regexp_replace(v_clean, '\mstage\s+(?=(manager|director|technician|hand|designer|crew|lighting)\M)', ' ', 'g');
+    -- Staff who run entry-level programmes ("Internship Program Manager", "Early Career Recruiter").
+    v_clean := regexp_replace(
+        v_clean,
+        '\m(intern|interns|internship|internships|student|graduate|grad|early[- ]career|campus|university|trainee|apprentice|apprenticeship)\s+(?=(program\s+|programme\s+)(manager|lead|director|coordinator|partner|specialist)\M|(recruit\w*|coordinator|success|relations|engagement|outreach|talent|advisor)\M)',
+        ' ', 'g');
 
-    IF v_clean_title ~* '\m(junior|jr\.?|intern|internship|working student|werkstudent|student|trainee|graduate|new grad|apprentice|ausbildung|stagiaire|stage|entry[- ]?level|early career)\M'
-       AND v_clean_title !~* '\m(senior|sr\.?|director|vp|vice president|chief|manager|mgr|head|principal|staff|lead)\M' THEN
+    IF v_clean !~ c_senior_override
+       AND (v_clean ~ c_entry_strong OR (v_clean ~ c_entry_weak AND v_clean !~ '\mlead\M')) THEN
         seniority := 'Junior / Entry';
         seniority_source := 'title_rule';
         RETURN NEXT;
         RETURN;
-    ELSIF v_clean_title ~* '\m(director|head|vp|vice president|chief|manager|mgr)\M'
-       OR v_clean_title ~* '^(field\s+)?(cto|cfo|ceo|ciso|cro)\M' THEN
+    ELSIF v_clean ~ c_manager OR v_clean ~ '^(field\s+)?(cto|cfo|ceo|ciso|cro|coo|cmo|cpo)\M' THEN
         seniority := 'Manager / Director / Exec';
         seniority_source := 'title_rule';
         RETURN NEXT;
         RETURN;
-    ELSIF v_clean_title ~* '\m(staff|principal|lead)\M' THEN
+    ELSIF v_clean ~ c_lead THEN
         seniority := 'Staff / Principal / Lead';
         seniority_source := 'title_rule';
         RETURN NEXT;
         RETURN;
-    ELSIF v_clean_title ~* '\m(senior|sr\.?)\M' THEN
+    ELSIF v_clean ~ c_senior THEN
         seniority := 'Senior';
         seniority_source := 'title_rule';
         RETURN NEXT;
         RETURN;
-    ELSIF v_clean_title ~* '\m(intermediate|mid[- ]?level|medior)\M' THEN
+    ELSIF v_clean ~ c_mid THEN
         seniority := 'Mid / Intermediate';
         seniority_source := 'title_rule';
         RETURN NEXT;
         RETURN;
     END IF;
 
-    -- Tier 3: years_regex from cleaned description.
+    -- Tier 3: years_regex from the cleaned description (0-1 Junior, 2-4 Mid, 5+ Senior).
     IF v_years IS NOT NULL THEN
         IF v_years <= 1 THEN
             seniority := 'Junior / Entry';
@@ -635,6 +704,57 @@ CREATE TRIGGER trg_job_listings_compute_derived
 BEFORE INSERT OR UPDATE ON job_listings
 FOR EACH ROW
 EXECUTE FUNCTION trg_job_listings_compute_derived();
+
+-- Re-apply the (re)calibrated derivation functions to stored rows. Only rows whose derived
+-- values actually change are written (zero MVCC churn on an already-calibrated table).
+-- work_mode is only upgraded from 'Non specificato': explicit source values are not stored
+-- separately, so a derived value never overrides one that came from the source.
+CREATE OR REPLACE FUNCTION refresh_job_listings_derived()
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_updated INTEGER;
+BEGIN
+    WITH calc AS (
+        SELECT
+            j.source,
+            j.source_id,
+            c.seniority,
+            c.seniority_source,
+            c.min_years_experience,
+            derive_job_country_or_area(j.source, j.location) AS country_or_area,
+            CASE
+                WHEN j.work_mode = 'Non specificato' THEN derive_job_work_mode(j.location, j.title, NULL)
+                ELSE j.work_mode
+            END AS work_mode
+        FROM job_listings j
+        CROSS JOIN LATERAL classify_job_seniority(
+            j.title,
+            COALESCE(clean_job_text(COALESCE(j.description, '')), ''),
+            j.raw_seniority,
+            j.experience_required
+        ) c
+    )
+    UPDATE job_listings j
+    SET seniority = calc.seniority,
+        seniority_source = calc.seniority_source,
+        min_years_experience = calc.min_years_experience,
+        country_or_area = calc.country_or_area,
+        work_mode = calc.work_mode
+    FROM calc
+    WHERE j.source = calc.source
+      AND j.source_id = calc.source_id
+      AND (j.seniority, j.seniority_source, j.min_years_experience, j.country_or_area, j.work_mode)
+          IS DISTINCT FROM
+          (calc.seniority, calc.seniority_source, calc.min_years_experience, calc.country_or_area, calc.work_mode);
+
+    GET DIAGNOSTICS v_updated = ROW_COUNT;
+    RETURN v_updated;
+END;
+$$;
 
 -- 7. Reusable JSONB batch-upsert interface with IS DISTINCT FROM zero-MVCC-churn guard.
 CREATE OR REPLACE FUNCTION upsert_job_listings_batch(p_items JSONB)
@@ -1346,9 +1466,9 @@ DROP TRIGGER IF EXISTS trg_tech_dictionary_resync ON tech_dictionary;
 INSERT INTO tech_dictionary (tech_name, category, match_regex, strip_regex, case_sensitive, enabled)
 VALUES
     ('Python',        'Language',      '(^|[^[:alnum:]_])python([^[:alnum:]_]|$)',                               NULL,                  FALSE, TRUE),
-    ('Go',            'Language',      '(^|[^[:alnum:]_])(Go|Golang|golang)([^[:alnum:]_]|$)',                   'go[- ]+to[- ]+market', TRUE,  TRUE),
+    ('Go', 'Language', '(^|[^[:alnum:]_])(Go|Golang|golang)([^[:alnum:]_]|$)', 'go[- ]+to[- ]+market|go\s*/\s*no[- ]go|\mno[- ]go\M|\mgo[- ]to\M|\mgo[- ]?getters?\M|\mgo[- ]live\M|\mvinted\s+go\M|\mgo\s+(beyond|deep|deeper|further|ahead|looking|above|back|big|far|faster|together|wild|out)\M|\mas you go\M|\mlet''s go\M|„go“|"go"', TRUE, TRUE),
     ('Ruby',          'Language',      '(^|[^[:alnum:]_])ruby([^[:alnum:]_]|$)',                                 NULL,                  FALSE, TRUE),
-    ('Ruby on Rails', 'Framework',     '(^|[^[:alnum:]_])(ruby on rails|rails)([^[:alnum:]_]|$)',                NULL,                  FALSE, TRUE),
+    ('Ruby on Rails', 'Framework', '(^|[^[:alnum:]_])([Rr]uby on [Rr]ails|RUBY ON RAILS|Rails)([^[:alnum:]_]|$)', '\m(payment|payments|banking|bank|partner|card|money|switching|power|fpga|asic|guard|safety)\s+rails\M', TRUE, TRUE),
     ('JavaScript',    'Language',      '(^|[^[:alnum:]_])(javascript|ecmascript)([^[:alnum:]_]|$)',              NULL,                  FALSE, TRUE),
     ('TypeScript',    'Language',      '(^|[^[:alnum:]_])typescript([^[:alnum:]_]|$)',                           NULL,                  FALSE, TRUE),
     ('Java',          'Language',      '(^|[^[:alnum:]_])java([^[:alnum:]_]|$)',                                 NULL,                  FALSE, TRUE),
@@ -1361,7 +1481,7 @@ VALUES
     ('PHP',           'Language',      '(^|[^[:alnum:]_])php([^[:alnum:]_]|$)',                                  NULL,                  FALSE, TRUE),
     ('Scala',         'Language',      '(^|[^[:alnum:]_])scala([^[:alnum:]_]|$)',                                NULL,                  FALSE, TRUE),
     ('Bash / Shell',  'Language',      '(^|[^[:alnum:]_])(bash|powershell)([^[:alnum:]_]|$)',                    NULL,                  FALSE, TRUE),
-    ('React',         'Framework',     '(^|[^[:alnum:]_])(react|reactjs|react\.js)([^[:alnum:]_]|$)',           NULL,                  FALSE, TRUE),
+    ('React', 'Framework', '(^|[^[:alnum:]_])(React|REACT|ReactJS|React\.js|reactjs|react\.js)([^[:alnum:]_]|$)', NULL, TRUE, TRUE),
     ('Vue.js',        'Framework',     '(^|[^[:alnum:]_])(vue\.js|vuejs|vue)([^[:alnum:]_]|$)',                  NULL,                  FALSE, TRUE),
     ('Angular',       'Framework',     '(^|[^[:alnum:]_])angular([^[:alnum:]_]|$)',                              NULL,                  FALSE, TRUE),
     ('Node.js',       'Framework',     '(^|[^[:alnum:]_])(node\.js|nodejs)([^[:alnum:]_]|$)',                    NULL,                  FALSE, TRUE),
@@ -1370,13 +1490,13 @@ VALUES
     ('Spring Boot',   'Framework',     '(^|[^[:alnum:]_])(spring boot|spring framework)([^[:alnum:]_]|$)',       NULL,                  FALSE, TRUE),
     ('GraphQL',       'API',           '(^|[^[:alnum:]_])graphql([^[:alnum:]_]|$)',                              NULL,                  FALSE, TRUE),
     ('AWS',           'Cloud & Infra', '(^|[^[:alnum:]_])(aws|amazon web services)([^[:alnum:]_]|$)',            NULL,                  FALSE, TRUE),
-    ('GCP',           'Cloud & Infra', '(^|[^[:alnum:]_])(gcp|google cloud platform|google cloud)([^[:alnum:]_]|$)', NULL,              FALSE, TRUE),
+    ('GCP', 'Cloud & Infra', '(^|[^[:alnum:]_])(gcp|google cloud platform|google cloud)([^[:alnum:]_]|$)', '\mich[-,[:space:]]+([[:alpha:]]+[,[:space:]]+){0,3}gcp\M|good clinical practice\s*\(?\s*gcp\s*\)?|gcp\s*\(\s*good clinical practice\s*\)', FALSE, TRUE),
     ('Azure',         'Cloud & Infra', '(^|[^[:alnum:]_])azure([^[:alnum:]_]|$)',                                NULL,                  FALSE, TRUE),
     ('Kubernetes',    'Cloud & Infra', '(^|[^[:alnum:]_])(kubernetes|k8s|aks|eks|gke)([^[:alnum:]_]|$)',         NULL,                  FALSE, TRUE),
     ('Docker',        'Cloud & Infra', '(^|[^[:alnum:]_])docker([^[:alnum:]_]|$)',                               NULL,                  FALSE, TRUE),
     ('Terraform',     'Cloud & Infra', '(^|[^[:alnum:]_])terraform([^[:alnum:]_]|$)',                            NULL,                  FALSE, TRUE),
     ('Ansible',       'Cloud & Infra', '(^|[^[:alnum:]_])ansible([^[:alnum:]_]|$)',                              NULL,                  FALSE, TRUE),
-    ('Helm',          'Cloud & Infra', '(^|[^[:alnum:]_])helm([^[:alnum:]_]|$)',                                 NULL,                  FALSE, TRUE),
+    ('Helm', 'Cloud & Infra', '(^|[^[:alnum:]_])helm([^[:alnum:]_]|$)', '\m(at|take|takes|taking|took)\s+the\s+helm\M|\mhelm\s+of\M', FALSE, TRUE),
     ('Linux',         'Cloud & Infra', '(^|[^[:alnum:]_])linux([^[:alnum:]_]|$)',                                NULL,                  FALSE, TRUE),
     ('Git',           'DevOps & Tools','(^|[^[:alnum:]_])git([^[:alnum:]_]|$)',                                  NULL,                  FALSE, TRUE),
     ('GitHub',        'DevOps & Tools','(^|[^[:alnum:]_])github([^[:alnum:]_]|$)',                               NULL,                  FALSE, TRUE),
@@ -1389,15 +1509,15 @@ VALUES
     ('Redis',         'Data & DB',     '(^|[^[:alnum:]_])redis([^[:alnum:]_]|$)',                                NULL,                  FALSE, TRUE),
     ('MongoDB',       'Data & DB',     '(^|[^[:alnum:]_])mongodb([^[:alnum:]_]|$)',                              NULL,                  FALSE, TRUE),
     ('Elasticsearch', 'Data & DB',     '(^|[^[:alnum:]_])elasticsearch([^[:alnum:]_]|$)',                        NULL,                  FALSE, TRUE),
-    ('Snowflake',     'Data & DB',     '(^|[^[:alnum:]_])snowflake([^[:alnum:]_]|$)',                            NULL,                  FALSE, TRUE),
+    ('Snowflake', 'Data & DB', '(^|[^[:alnum:]_])snowflake([^[:alnum:]_]|$)', '\m(customers|clients|brands|companies|organizations)\s*,?\s+(such as|including|like)\s+[^.;]{0,100}|[^.;]{0,100}\m(rely|relies|trust|trusts)\s+on\M', FALSE, TRUE),
     ('Kafka',         'Data & DB',     '(^|[^[:alnum:]_])kafka([^[:alnum:]_]|$)',                                NULL,                  FALSE, TRUE),
-    ('Spark',         'Data & DB',     '(^|[^[:alnum:]_])(apache spark|pyspark|spark)([^[:alnum:]_]|$)',         NULL,                  FALSE, TRUE),
+    ('Spark', 'Data & DB', '(^|[^[:alnum:]_])(Spark|SPARK|PySpark|Pyspark|pyspark|\(py\)spark|spark\s*sql)([^[:alnum:]_]|$)', '\mspark\s+(creativity|conversations?|curiosity|joy|bold|real|innovation|ideas|change|interest|meaningful|debate|excitement|imagination|impact|growth|new)\M', TRUE, TRUE),
     ('RabbitMQ',      'Data & DB',     '(^|[^[:alnum:]_])rabbitmq([^[:alnum:]_]|$)',                             NULL,                  FALSE, TRUE),
     ('dbt',           'Data & DB',     '(^|[^[:alnum:]_])dbt([^[:alnum:]_]|$)',                                  NULL,                  FALSE, TRUE),
-    ('AI / LLM',      'AI & ML',       '(^|[^[:alnum:]_])(llm|llms|generative ai|genai|machine learning|pytorch|tensorflow|langchain)([^[:alnum:]_]|$)', NULL, FALSE, TRUE),
-    ('Salesforce',    'Enterprise',    '(^|[^[:alnum:]_])salesforce([^[:alnum:]_]|$)',                           NULL,                  FALSE, TRUE),
+    ('AI / LLM', 'AI & ML', '(^|[^[:alnum:]_])(llm|llms|generative ai|genai|machine learning|pytorch|tensorflow|langchain)([^[:alnum:]_]|$)', '\mll\.?b\.?\s*(,|/|and|or)?\s*ll\.?m\.?\M|\mll\.?m\.?\s+(degree|in\s+law)|master of laws', FALSE, TRUE),
+    ('Salesforce', 'Enterprise', '(^|[^[:alnum:]_])salesforce([^[:alnum:]_]|$)', '\m(customers|clients|brands|companies|organizations)\s*,?\s+(such as|including|like)\s+[^.;]{0,100}|[^.;]{0,100}\m(rely|relies|trust|trusts)\s+on\M', FALSE, TRUE),
     ('Cisco',         'Networking',    '(^|[^[:alnum:]_])cisco([^[:alnum:]_]|$)',                                NULL,                  FALSE, TRUE),
-    ('SAP',           'Enterprise',    '(^|[^[:alnum:]_])sap([^[:alnum:]_]|$)',                                  NULL,                  FALSE, TRUE)
+    ('SAP',           'Enterprise',    '(^|[^[:alnum:]_])sap([^[:alnum:]_]|$)',                                  '\msap(''|’)?s\s+([[:alpha:]]+\s+){0,3}(investment|investor|acquisition|backing)',                  FALSE, TRUE)
 ON CONFLICT (tech_name) DO UPDATE SET
     category = EXCLUDED.category,
     match_regex = EXCLUDED.match_regex,
@@ -1521,6 +1641,9 @@ UPDATE job_listings
 SET search_tsv = NULL
 WHERE search_tsv IS NULL;
 
+-- Re-apply the calibrated seniority / geography / work-mode rules to existing rows.
+SELECT refresh_job_listings_derived();
+
 -- Ensure job_technologies is in sync for existing rows.
 SELECT resync_all_job_technologies();
 
@@ -1573,6 +1696,7 @@ WITH raw_tokens AS (
         j.removed,
         j.first_seen,
         j.published_at,
+        j.search_tsv,
         CASE
             WHEN COALESCE(NULLIF(BTRIM(j.location), ''), '') = '' THEN 'Non specificata'
             ELSE BTRIM(token)
@@ -1594,6 +1718,7 @@ SELECT
     removed,
     first_seen,
     published_at,
+    search_tsv,
     location_token,
     derive_job_country_or_area(source, location_token) AS country_or_area
 FROM raw_tokens;
@@ -1612,6 +1737,7 @@ SELECT
     j.removed,
     j.first_seen,
     j.published_at,
+    j.search_tsv,
     jt.tech_name,
     td.category
 FROM job_technologies jt
