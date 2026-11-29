@@ -1,0 +1,666 @@
+{
+  "name": "JobStream Incremental Ingestion (10m)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 10
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        0,
+        160
+      ],
+      "id": "a1000001-0001-4000-8000-000000000001",
+      "name": "Schedule Trigger (10m)"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -20
+      ],
+      "id": "a1000001-0001-4000-8000-000000000002",
+      "name": "When clicking Execute workflow"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n    endpoint_url,\n    to_char(\n        (COALESCE(last_checkpoint, NOW() - INTERVAL '24 hours') - INTERVAL '5 minutes') AT TIME ZONE 'Europe/Stockholm',\n        'YYYY-MM-DD\"T\"HH24:MI:SS'\n    ) AS updated_after,\n    to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS run_started_at\nFROM ingestion_sources\nWHERE source_key = 'jobstream'\n  AND enabled IS TRUE;",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        240,
+        80
+      ],
+      "id": "a1000001-0001-4000-8000-000000000003",
+      "name": "Get JobStream Checkpoint",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.endpoint_url }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "updated-after",
+              "value": "={{ $json.updated_after }}"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "TAP-JobMarketAnalytics-Demo/1.0 (Academic/Non-Commercial)"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "position": [
+        480,
+        80
+      ],
+      "id": "a1000001-0001-4000-8000-000000000004",
+      "name": "HTTP Request (JobStream)"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "b2000001-0000-4000-8000-000000000001",
+              "leftValue": "={{ Array.isArray($json.body) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        660,
+        80
+      ],
+      "id": "a1000001-0001-4000-8000-000000000016",
+      "name": "If Response Is Array"
+    },
+    {
+      "parameters": {
+        "fieldToSplitOut": "body",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1.1,
+      "position": [
+        880,
+        -40
+      ],
+      "id": "a1000001-0001-4000-8000-000000000005",
+      "name": "Split Out Stream Items"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "b2000001-0001-4000-8000-000000000001",
+              "leftValue": "={{ $json.identified_language ?? '' }}",
+              "rightValue": "en",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "b2000001-0001-4000-8000-000000000002",
+              "leftValue": "={{ Boolean($json.removed) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "false",
+                "singleValue": true
+              }
+            },
+            {
+              "id": "b2000001-0001-4000-8000-000000000003",
+              "leftValue": "={{ String($json.id ?? '') }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2.4,
+      "position": [
+        960,
+        -160
+      ],
+      "id": "a1000001-0001-4000-8000-000000000006",
+      "name": "Filter Active EN"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "c3000001-0001-4000-8000-000000000001",
+              "name": "source",
+              "value": "jobstream",
+              "type": "string"
+            },
+            {
+              "id": "c3000001-0001-4000-8000-000000000002",
+              "name": "source_board",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "c3000001-0001-4000-8000-000000000003",
+              "name": "source_id",
+              "value": "={{ String($json.id) }}",
+              "type": "string"
+            },
+            {
+              "id": "c3000001-0001-4000-8000-000000000004",
+              "name": "title",
+              "value": "={{ ($json.headline ?? '').trim() }}",
+              "type": "string"
+            },
+            {
+              "id": "c3000001-0001-4000-8000-000000000005",
+              "name": "company",
+              "value": "={{ ($json.employer?.name ?? '').trim() }}",
+              "type": "string"
+            },
+            {
+              "id": "c3000001-0001-4000-8000-000000000006",
+              "name": "location",
+              "value": "={{ ($json.workplace_address?.municipality ?? $json.workplace_address?.city ?? '').trim() }}",
+              "type": "string"
+            },
+            {
+              "id": "c3000001-0001-4000-8000-000000000007",
+              "name": "description",
+              "value": "={{ $json.description?.text ?? '' }}",
+              "type": "string"
+            },
+            {
+              "id": "c3000001-0001-4000-8000-000000000008",
+              "name": "url",
+              "value": "={{ ($json.webpage_url ?? '').trim() }}",
+              "type": "string"
+            },
+            {
+              "id": "c3000001-0001-4000-8000-000000000009",
+              "name": "removed",
+              "value": "={{ false }}",
+              "type": "boolean"
+            },
+            {
+              "id": "c3000001-0001-4000-8000-000000000010",
+              "name": "source_updated_at",
+              "value": "={{ $json.timestamp ? new Date(Number($json.timestamp)).toISOString() : '' }}",
+              "type": "string"
+            },
+            {
+              "id": "c3000001-0001-4000-8000-000000000011",
+              "name": "published_at",
+              "value": "={{ ($json.publication_date ?? '').trim() }}",
+              "type": "string"
+            },
+            {
+              "id": "c3000001-0001-4000-8000-000000000012",
+              "name": "experience_required",
+              "value": "={{ $json.experience_required === true ? 'true' : ($json.experience_required === false ? 'false' : '') }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        1200,
+        -160
+      ],
+      "id": "a1000001-0001-4000-8000-000000000007",
+      "name": "Normalize Active EN"
+    },
+    {
+      "parameters": {
+        "aggregate": "aggregateAllItemData",
+        "destinationFieldName": "items",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.aggregate",
+      "typeVersion": 1,
+      "position": [
+        1440,
+        -160
+      ],
+      "id": "a1000001-0001-4000-8000-000000000008",
+      "name": "Aggregate Active Batch"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT *\nFROM upsert_job_listings_batch(\n    (\n        SELECT COALESCE(\n            jsonb_agg(\n                item || jsonb_build_object(\n                    'source_updated_at',\n                    parse_timestamptz_in_tz(item->>'source_updated_at', 'UTC'),\n                    'published_at',\n                    parse_timestamptz_in_tz(item->>'published_at', 'Europe/Stockholm'),\n                    'experience_required',\n                    CASE\n                        WHEN item->>'experience_required' = 'true' THEN to_jsonb(TRUE)\n                        WHEN item->>'experience_required' = 'false' THEN to_jsonb(FALSE)\n                        ELSE 'null'::jsonb\n                    END\n                )\n            ),\n            '[]'::jsonb\n        )\n        FROM jsonb_array_elements($1::jsonb) AS item\n    )\n);",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json.items ?? []) ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        1680,
+        -160
+      ],
+      "id": "a1000001-0001-4000-8000-000000000009",
+      "name": "Batch Upsert JobStream Active",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "b2000001-0002-4000-8000-000000000001",
+              "leftValue": "={{ Boolean($json.removed) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            },
+            {
+              "id": "b2000001-0002-4000-8000-000000000002",
+              "leftValue": "={{ String($json.id ?? '') }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2.4,
+      "position": [
+        960,
+        40
+      ],
+      "id": "a1000001-0001-4000-8000-000000000010",
+      "name": "Filter Removed"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "c3000002-0001-4000-8000-000000000001",
+              "name": "source_id",
+              "value": "={{ String($json.id) }}",
+              "type": "string"
+            },
+            {
+              "id": "c3000002-0001-4000-8000-000000000002",
+              "name": "removed_date",
+              "value": "={{ ($json.removed_date ?? '').trim() }}",
+              "type": "string"
+            },
+            {
+              "id": "c3000002-0001-4000-8000-000000000003",
+              "name": "source_updated_at",
+              "value": "={{ $json.timestamp ? new Date(Number($json.timestamp)).toISOString() : '' }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        1200,
+        40
+      ],
+      "id": "a1000001-0001-4000-8000-000000000011",
+      "name": "Normalize Removed"
+    },
+    {
+      "parameters": {
+        "aggregate": "aggregateAllItemData",
+        "destinationFieldName": "items",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.aggregate",
+      "typeVersion": 1,
+      "position": [
+        1440,
+        40
+      ],
+      "id": "a1000001-0001-4000-8000-000000000012",
+      "name": "Aggregate Removed Batch"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT *\nFROM apply_job_removals_batch(\n    'jobstream',\n    $1::jsonb,\n    'Europe/Stockholm'\n);",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json.items ?? []) ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        1680,
+        40
+      ],
+      "id": "a1000001-0001-4000-8000-000000000013",
+      "name": "Batch Mark JobStream Removed",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT *\nFROM advance_jobstream_checkpoint(\n    NULLIF(\n        GREATEST(\n            COALESCE(to_timestamp(NULLIF($1::bigint, 0) / 1000.0), '-infinity'::timestamptz),\n            COALESCE(parse_timestamptz_in_tz($2, 'Europe/Stockholm'), '-infinity'::timestamptz)\n        ),\n        '-infinity'::timestamptz\n    ),\n    $3::timestamptz,\n    $4::integer\n);",
+        "options": {
+          "queryReplacement": "={{ [ (Array.isArray($json.body) ? $json.body : []).reduce((m, x) => Math.max(m, Number(x?.timestamp || 0)), 0), (Array.isArray($json.body) ? $json.body : []).reduce((m, x) => (x?.removed_date && String(x.removed_date) > m ? String(x.removed_date) : m), ''), $('Get JobStream Checkpoint').first().json.run_started_at, (Array.isArray($json.body) ? $json.body : []).filter(x => x && x.id).length ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        720,
+        220
+      ],
+      "id": "a1000001-0001-4000-8000-000000000014",
+      "name": "Update JobStream Checkpoint",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT record_ingestion_source_error('jobstream', $1);",
+        "options": {
+          "queryReplacement": "={{ [ String($json.error?.message ?? $json.message ?? (Array.isArray($json.body) ? 'JobStream HTTP request failed' : 'JobStream returned non-array JSON payload')) ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        720,
+        400
+      ],
+      "id": "a1000001-0001-4000-8000-000000000015",
+      "name": "Record JobStream Error",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "When clicking Execute workflow": {
+      "main": [
+        [
+          {
+            "node": "Get JobStream Checkpoint",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule Trigger (10m)": {
+      "main": [
+        [
+          {
+            "node": "Get JobStream Checkpoint",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get JobStream Checkpoint": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request (JobStream)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Request (JobStream)": {
+      "main": [
+        [
+          {
+            "node": "If Response Is Array",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record JobStream Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Response Is Array": {
+      "main": [
+        [
+          {
+            "node": "Split Out Stream Items",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Update JobStream Checkpoint",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record JobStream Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Out Stream Items": {
+      "main": [
+        [
+          {
+            "node": "Filter Active EN",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Filter Removed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter Active EN": {
+      "main": [
+        [
+          {
+            "node": "Normalize Active EN",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Active EN": {
+      "main": [
+        [
+          {
+            "node": "Aggregate Active Batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Aggregate Active Batch": {
+      "main": [
+        [
+          {
+            "node": "Batch Upsert JobStream Active",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter Removed": {
+      "main": [
+        [
+          {
+            "node": "Normalize Removed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Removed": {
+      "main": [
+        [
+          {
+            "node": "Aggregate Removed Batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Aggregate Removed Batch": {
+      "main": [
+        [
+          {
+            "node": "Batch Mark JobStream Removed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "timezone": "Europe/Rome",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": true,
+    "saveExecutionProgress": false
+  },
+  "active": true,
+  "id": "JbStrm10mInc0001",
+  "tags": []
+}

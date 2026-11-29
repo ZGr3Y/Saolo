@@ -780,6 +780,185 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION parse_timestamptz_in_tz(
+    p_value TEXT,
+    p_default_tz TEXT DEFAULT 'UTC'
+)
+RETURNS TIMESTAMPTZ
+LANGUAGE plpgsql
+IMMUTABLE
+PARALLEL SAFE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_trimmed TEXT := NULLIF(BTRIM(COALESCE(p_value, '')), '');
+BEGIN
+    IF v_trimmed IS NULL THEN
+        RETURN NULL;
+    END IF;
+
+    IF v_trimmed ~ '(Z|z|[+-][0-9]{2}:?[0-9]{2})$' THEN
+        RETURN v_trimmed::TIMESTAMPTZ;
+    END IF;
+
+    RETURN v_trimmed::TIMESTAMP AT TIME ZONE COALESCE(NULLIF(BTRIM(p_default_tz), ''), 'UTC');
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION apply_job_removals_batch(
+    p_source TEXT,
+    p_items JSONB,
+    p_default_tz TEXT DEFAULT 'UTC'
+)
+RETURNS TABLE (
+    processed_count INTEGER,
+    removed_count INTEGER,
+    ignored_count INTEGER
+)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_source TEXT := BTRIM(COALESCE(p_source, ''));
+BEGIN
+    IF v_source = '' OR p_items IS NULL OR jsonb_typeof(p_items) <> 'array' OR jsonb_array_length(p_items) = 0 THEN
+        processed_count := 0;
+        removed_count := 0;
+        ignored_count := 0;
+        RETURN NEXT;
+        RETURN;
+    END IF;
+
+    RETURN QUERY
+    WITH raw_removals AS (
+        SELECT
+            BTRIM(COALESCE(x.source_id, '')) AS source_id,
+            parse_timestamptz_in_tz(x.removed_date, p_default_tz) AS removed_ts,
+            parse_timestamptz_in_tz(x.source_updated_at, 'UTC') AS updated_ts
+        FROM jsonb_to_recordset(p_items) AS x(
+            source_id TEXT,
+            removed_date TEXT,
+            source_updated_at TEXT
+        )
+        WHERE BTRIM(COALESCE(x.source_id, '')) <> ''
+    ),
+    normalized AS (
+        SELECT
+            r.source_id,
+            COALESCE(r.removed_ts, r.updated_ts) AS removed_at_ts,
+            COALESCE(r.updated_ts, r.removed_ts) AS order_ts,
+            (r.updated_ts IS NOT NULL) AS has_ms_ts
+        FROM raw_removals r
+    ),
+    deduped AS (
+        SELECT DISTINCT ON (n.source_id)
+            n.source_id,
+            n.removed_at_ts,
+            n.order_ts,
+            n.has_ms_ts
+        FROM normalized n
+        ORDER BY n.source_id, n.order_ts DESC NULLS LAST
+    ),
+    updated AS (
+        UPDATE job_listings j
+        SET removed = TRUE,
+            removed_at = COALESCE(j.removed_at, d.removed_at_ts, NOW()),
+            source_updated_at = CASE
+                WHEN d.order_ts IS NULL THEN j.source_updated_at
+                WHEN j.source_updated_at IS NULL THEN d.order_ts
+                ELSE GREATEST(j.source_updated_at, d.order_ts)
+            END
+        FROM deduped d
+        WHERE j.source = v_source
+          AND j.source_id = d.source_id
+          AND (
+              j.source_updated_at IS NULL
+              OR d.order_ts IS NULL
+              OR (d.has_ms_ts AND d.order_ts >= j.source_updated_at)
+              OR (NOT d.has_ms_ts AND d.order_ts >= date_trunc('second', j.source_updated_at))
+          )
+          AND (
+              j.removed IS NOT TRUE
+              OR j.removed_at IS NULL
+          )
+        RETURNING j.source_id
+    )
+    SELECT
+        (SELECT COUNT(*)::INTEGER FROM deduped) AS processed_count,
+        (SELECT COUNT(*)::INTEGER FROM updated) AS removed_count,
+        ((SELECT COUNT(*)::INTEGER FROM deduped) - (SELECT COUNT(*)::INTEGER FROM updated)) AS ignored_count;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION advance_jobstream_checkpoint(
+    p_max_event_ts TIMESTAMPTZ,
+    p_run_started_at TIMESTAMPTZ,
+    p_batch_count INTEGER
+)
+RETURNS TABLE (
+    source_key TEXT,
+    last_checkpoint TIMESTAMPTZ,
+    last_status TEXT,
+    last_count INTEGER,
+    total_runs BIGINT
+)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_ref_now TIMESTAMPTZ := COALESCE(p_run_started_at, NOW());
+    v_candidate TIMESTAMPTZ;
+BEGIN
+    v_candidate := GREATEST(
+        CASE
+            WHEN p_max_event_ts IS NOT NULL THEN LEAST(p_max_event_ts, NOW())
+            ELSE v_ref_now - INTERVAL '2 minutes'
+        END,
+        v_ref_now - INTERVAL '2 minutes'
+    );
+
+    RETURN QUERY
+    UPDATE ingestion_sources s
+    SET last_checkpoint = GREATEST(
+            COALESCE(s.last_checkpoint, '-infinity'::TIMESTAMPTZ),
+            v_candidate
+        ),
+        last_run_at = NOW(),
+        last_success_at = NOW(),
+        last_status = 'ok',
+        last_count = GREATEST(COALESCE(p_batch_count, 0), 0),
+        total_runs = s.total_runs + 1,
+        consecutive_failures = 0
+    WHERE s.source_key = 'jobstream'
+    RETURNING s.source_key, s.last_checkpoint, s.last_status, s.last_count, s.total_runs;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION record_ingestion_source_error(
+    p_source_key TEXT,
+    p_error TEXT
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+    UPDATE ingestion_sources
+    SET last_run_at = NOW(),
+        last_status = 'error',
+        last_count = 0,
+        total_runs = total_runs + 1,
+        consecutive_failures = consecutive_failures + 1,
+        last_error_at = NOW(),
+        last_error = LEFT(COALESCE(NULLIF(BTRIM(p_error), ''), 'Unknown ingestion error'), 1000)
+    WHERE source_key = p_source_key;
+END;
+$$;
+
 -- 8. Configurable technology dictionary & materialized job_technologies table.
 CREATE TABLE IF NOT EXISTS tech_dictionary (
     tech_name TEXT PRIMARY KEY,

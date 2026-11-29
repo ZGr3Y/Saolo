@@ -40,7 +40,7 @@
           "showLineNumbers": false,
           "showMiniMap": false
         },
-        "content": "### Job Market Analytics (Demo)\n- **Perimetro dei dati**: le metriche riflettono esclusivamente le fonti configurate (**Greenhouse GitLab** snapshot + **JobStream Arbetsförmedlingen `en`** incrementale), **non l'intero mercato del lavoro**.\n- **Significato di `first_seen`**: data/ora della **prima acquisizione** nel database (preservata nelle riesecuzioni idempotenti), non necessariamente la pubblicazione originale dell'annuncio.\n- **Seniority & Tecnologie**: seniority classificata in modo trasparente dal **solo titolo** (distinguendo i casi espliciti da `Non classificabile`); tecnologie rilevate tramite `tech_dictionary` su HTML decodificato/ripulito con delimitatori appropriati (**al massimo 1 conteggio per tecnologia per annuncio**).",
+        "content": "### Job Market Analytics (Demo)\n- **Perimetro dei dati**: le metriche riflettono esclusivamente le fonti configurate (**Greenhouse GitLab** snapshot + **JobStream Arbetsförmedlingen `en`** incrementale 10m), **non l'intero mercato del lavoro**.\n- **`published_at` vs `first_seen`**: `published_at` indica la data di pubblicazione originale dichiarata dalla fonte (ove fornita), mentre `first_seen` indica la **prima acquisizione** nel database locale (preservata nelle riesecuzioni idempotenti).\n- **Storico rimozioni & Seniority**: gli annunci chiusi/rimossi restano storicizzati (`removed = true`, `removed_at`) senza eliminazione; la seniority usa una cascata deterministica trasparente (`api_native` → `title_rule` → `years_regex` → `Non specificato`) e le tecnologie vengono rilevate su testo pulito (**max 1 per tecnologia per annuncio**).",
         "mode": "markdown"
       },
       "pluginVersion": "13.3.2",
@@ -562,6 +562,202 @@
         "type": "grafana-postgresql-datasource",
         "uid": "eg5o2qjmpr18ge"
       },
+      "description": "Annunci chiusi o rimossi raggruppati per giorno di rimozione (removed_at in Europe/Rome) e per fonte. Conserva lo storico completo senza eliminare gli annunci chiusi.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "Annunci rimossi",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "bars",
+            "fillOpacity": 85,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "decimals": 0,
+          "mappings": [],
+          "noValue": "Nessun annuncio rimosso nell'intervallo selezionato",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "semi-dark-red",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 15
+      },
+      "id": 16,
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "13.3.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "eg5o2qjmpr18ge"
+          },
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT\n  date_trunc('day', removed_at AT TIME ZONE 'Europe/Rome') AT TIME ZONE 'Europe/Rome' AS time,\n  source AS metric,\n  COUNT(*) AS value\nFROM v_job_listings_enriched\nWHERE removed IS TRUE\n  AND removed_at IS NOT NULL\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND $__timeFilter(removed_at)\nGROUP BY 1, 2\nORDER BY 1, 2;",
+          "refId": "A"
+        }
+      ],
+      "title": "Offerte chiuse / rimosse nel tempo (removed_at)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "eg5o2qjmpr18ge"
+      },
+      "description": "Confronto giornaliero (Europe/Rome) tra data di pubblicazione originale dichiarata dalla fonte (published_at, ove disponibile) e data di prima acquisizione nel database locale (first_seen).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "Annunci",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "pointSize": 6,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "decimals": 0,
+          "mappings": [],
+          "noValue": "Nessun dato disponibile nell'intervallo selezionato",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 15
+      },
+      "id": 17,
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "13.3.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "eg5o2qjmpr18ge"
+          },
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "WITH filtered AS (\n  SELECT\n    first_seen,\n    published_at\n  FROM v_job_listings_enriched\n  WHERE source IN (${source:sqlstring})\n    AND company IN (${company:sqlstring})\n    AND seniority IN (${seniority:sqlstring})\n    AND (\n      ${status:sqlstring} = 'all'\n      OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n      OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n    )\n)\nSELECT\n  date_trunc('day', first_seen AT TIME ZONE 'Europe/Rome') AT TIME ZONE 'Europe/Rome' AS time,\n  'Prima acquisizione (first_seen)' AS metric,\n  COUNT(*) AS value\nFROM filtered\nWHERE $__timeFilter(first_seen)\nGROUP BY 1\nUNION ALL\nSELECT\n  date_trunc('day', published_at AT TIME ZONE 'Europe/Rome') AT TIME ZONE 'Europe/Rome' AS time,\n  'Pubblicazione originale (published_at)' AS metric,\n  COUNT(*) AS value\nFROM filtered\nWHERE published_at IS NOT NULL\n  AND $__timeFilter(published_at)\nGROUP BY 1\nORDER BY 1, 2;",
+          "refId": "A"
+        }
+      ],
+      "title": "Pubblicazione originale (published_at) vs Prima acquisizione (first_seen)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "eg5o2qjmpr18ge"
+      },
       "description": "Raggruppamento per titolo esatto (senza riclassificazioni arbitrarie).",
       "fieldConfig": {
         "defaults": {
@@ -598,7 +794,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 15
+        "y": 23
       },
       "id": 8,
       "options": {
@@ -684,7 +880,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 15
+        "y": 23
       },
       "id": 9,
       "options": {
@@ -769,7 +965,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 24
+        "y": 32
       },
       "id": 10,
       "options": {
@@ -854,7 +1050,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 24
+        "y": 32
       },
       "id": 11,
       "options": {
@@ -939,7 +1135,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 33
+        "y": 41
       },
       "id": 12,
       "options": {
@@ -1025,7 +1221,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 33
+        "y": 41
       },
       "id": 13,
       "options": {
@@ -1174,7 +1370,7 @@
         "h": 11,
         "w": 24,
         "x": 0,
-        "y": 42
+        "y": 50
       },
       "id": 14,
       "options": {
@@ -1205,7 +1401,7 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT\n  title AS \"Titolo\",\n  company AS \"Azienda\",\n  source AS \"Fonte\",\n  seniority AS \"Seniority\",\n  location AS \"Località\",\n  technologies AS \"Tecnologie\",\n  first_seen AS \"First Seen\",\n  removed AS \"Rimosso\",\n  url AS \"Link\"\nFROM v_job_listings_table\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nORDER BY first_seen DESC, title ASC\nLIMIT 500;",
+          "rawSql": "SELECT\n  title AS \"Titolo\",\n  company AS \"Azienda\",\n  source AS \"Fonte\",\n  seniority AS \"Seniority\",\n  location AS \"Località\",\n  technologies AS \"Tecnologie\",\n  published_at AS \"Pubblicato\",\n  first_seen AS \"First Seen\",\n  removed AS \"Rimosso\",\n  removed_at AS \"Rimosso il\",\n  url AS \"Link\"\nFROM v_job_listings_table\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nORDER BY first_seen DESC, title ASC\nLIMIT 500;",
           "refId": "A"
         }
       ],
@@ -1235,7 +1431,7 @@
         "h": 7,
         "w": 24,
         "x": 0,
-        "y": 53
+        "y": 61
       },
       "id": 15,
       "options": {
