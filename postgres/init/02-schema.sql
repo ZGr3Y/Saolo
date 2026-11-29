@@ -35,10 +35,10 @@ ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
 ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS last_checked_at TIMESTAMPTZ;
 ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS raw_seniority TEXT;
 ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS experience_required BOOLEAN;
-ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS work_mode TEXT NOT NULL DEFAULT 'Non specificato';
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS work_mode TEXT NOT NULL DEFAULT 'Not specified';
 ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS country_or_area TEXT NOT NULL DEFAULT 'Non specificata';
 ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS min_years_experience SMALLINT;
-ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS seniority TEXT NOT NULL DEFAULT 'Non specificato';
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS seniority TEXT NOT NULL DEFAULT 'Not specified';
 ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS seniority_source TEXT NOT NULL DEFAULT 'unclassified';
 ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS search_tsv TSVECTOR;
 ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS department TEXT;
@@ -89,6 +89,30 @@ WHERE title IS DISTINCT FROM BTRIM(title)
    OR url IS DISTINCT FROM BTRIM(url)
    OR last_seen IS NULL;
 
+-- English labels migration: databases created before the English localisation stored the
+-- 'Non specificato' placeholder. Rewrite it once (derived-value triggers off, single transaction)
+-- and let the block below recreate the CHECK constraints with the English values.
+ALTER TABLE job_listings ALTER COLUMN work_mode SET DEFAULT 'Not specified';
+ALTER TABLE job_listings ALTER COLUMN seniority SET DEFAULT 'Not specified';
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname IN ('chk_job_listings_work_mode', 'chk_job_listings_seniority')
+          AND pg_get_constraintdef(oid) LIKE '%Non specificato%'
+    ) THEN
+        ALTER TABLE job_listings DROP CONSTRAINT IF EXISTS chk_job_listings_work_mode;
+        ALTER TABLE job_listings DROP CONSTRAINT IF EXISTS chk_job_listings_seniority;
+        ALTER TABLE job_listings DISABLE TRIGGER USER;
+        UPDATE job_listings
+        SET work_mode = CASE WHEN work_mode = 'Non specificato' THEN 'Not specified' ELSE work_mode END,
+            seniority = CASE WHEN seniority = 'Non specificato' THEN 'Not specified' ELSE seniority END
+        WHERE work_mode = 'Non specificato' OR seniority = 'Non specificato';
+        ALTER TABLE job_listings ENABLE TRIGGER USER;
+    END IF;
+END
+$$;
+
 -- Relational CHECK constraints (added idempotently).
 DO $$
 BEGIN
@@ -103,7 +127,7 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_job_listings_work_mode') THEN
         ALTER TABLE job_listings
             ADD CONSTRAINT chk_job_listings_work_mode
-            CHECK (work_mode IN ('Remote', 'Hybrid', 'Onsite', 'Non specificato'));
+            CHECK (work_mode IN ('Remote', 'Hybrid', 'Onsite', 'Not specified'));
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_job_listings_seniority') THEN
         ALTER TABLE job_listings
@@ -114,7 +138,7 @@ BEGIN
                 'Senior',
                 'Staff / Principal / Lead',
                 'Manager / Director / Exec',
-                'Non specificato'
+                'Not specified'
             ));
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_job_listings_seniority_source') THEN
@@ -365,7 +389,7 @@ BEGIN
         END IF;
     END LOOP;
 
-    RETURN 'Non specificato';
+    RETURN 'Not specified';
 END;
 $$;
 
@@ -667,7 +691,7 @@ BEGIN
     END IF;
 
     -- Tier 4: unclassified.
-    seniority := 'Non specificato';
+    seniority := 'Not specified';
     seniority_source := 'unclassified';
     RETURN NEXT;
 END;
@@ -902,7 +926,7 @@ SECURITY INVOKER
 SET search_path = public, pg_temp
 AS $$
     SELECT CASE
-        WHEN p_min_eur_year IS NULL OR p_max_eur_year IS NULL THEN 'Non dichiarato'
+        WHEN p_min_eur_year IS NULL OR p_max_eur_year IS NULL THEN 'Not disclosed'
         WHEN (p_min_eur_year + p_max_eur_year) / 2.0 < 30000 THEN '< 30k'
         WHEN (p_min_eur_year + p_max_eur_year) / 2.0 < 50000 THEN '30k-50k'
         WHEN (p_min_eur_year + p_max_eur_year) / 2.0 < 80000 THEN '50k-80k'
@@ -999,7 +1023,7 @@ BEGIN
             NEW.title,
             CASE
                 WHEN TG_OP = 'INSERT' OR NEW.work_mode IS DISTINCT FROM OLD.work_mode
-                    THEN NULLIF(NEW.work_mode, 'Non specificato')
+                    THEN NULLIF(NEW.work_mode, 'Not specified')
                 ELSE NULL
             END
         );
@@ -1048,7 +1072,7 @@ EXECUTE FUNCTION trg_job_listings_compute_derived();
 
 -- Re-apply the (re)calibrated derivation functions (seniority, geography, salary, company) to stored rows. Only rows whose derived
 -- values actually change are written (zero MVCC churn on an already-calibrated table).
--- work_mode is only upgraded from 'Non specificato': explicit source values are not stored
+-- work_mode is only upgraded from 'Not specified': explicit source values are not stored
 -- separately, so a derived value never overrides one that came from the source.
 CREATE OR REPLACE FUNCTION refresh_job_listings_derived()
 RETURNS INTEGER
@@ -1072,7 +1096,7 @@ BEGIN
             extract_skill_terms(d.clean_desc) AS skill_terms,
             derive_job_country_or_area(j.source, j.location) AS country_or_area,
             CASE
-                WHEN j.work_mode = 'Non specificato' THEN derive_job_work_mode(j.location, j.title, NULL)
+                WHEN j.work_mode = 'Not specified' THEN derive_job_work_mode(j.location, j.title, NULL)
                 ELSE j.work_mode
             END AS work_mode
         FROM job_listings j
@@ -1160,8 +1184,8 @@ BEGIN
             NULLIF(BTRIM(x.salary_currency), '') AS salary_raw_currency,
             NULLIF(BTRIM(x.salary_period), '') AS salary_raw_period,
             COALESCE(
-                NULLIF(derive_job_work_mode(NULL, NULL, NULLIF(BTRIM(x.work_mode), '')), 'Non specificato'),
-                'Non specificato'
+                NULLIF(derive_job_work_mode(NULL, NULL, NULLIF(BTRIM(x.work_mode), '')), 'Not specified'),
+                'Not specified'
             ) AS explicit_work_mode
         FROM jsonb_to_recordset(p_items) AS x(
             source TEXT,
@@ -1267,7 +1291,7 @@ BEGIN
             salary_raw_currency = CASE WHEN COALESCE(EXCLUDED.salary_raw_min, EXCLUDED.salary_raw_max) IS NOT NULL THEN EXCLUDED.salary_raw_currency ELSE job_listings.salary_raw_currency END,
             salary_raw_period = CASE WHEN COALESCE(EXCLUDED.salary_raw_min, EXCLUDED.salary_raw_max) IS NOT NULL THEN EXCLUDED.salary_raw_period ELSE job_listings.salary_raw_period END,
             work_mode = CASE
-                WHEN EXCLUDED.work_mode <> 'Non specificato' THEN EXCLUDED.work_mode
+                WHEN EXCLUDED.work_mode <> 'Not specified' THEN EXCLUDED.work_mode
                 ELSE derive_job_work_mode(
                     COALESCE(NULLIF(EXCLUDED.location, ''), job_listings.location),
                     COALESCE(EXCLUDED.title, job_listings.title),
@@ -1298,7 +1322,7 @@ BEGIN
                     IS DISTINCT FROM
                     (job_listings.salary_raw_min, job_listings.salary_raw_max, job_listings.salary_raw_currency, job_listings.salary_raw_period))
             OR (CASE
-                WHEN EXCLUDED.work_mode <> 'Non specificato' THEN EXCLUDED.work_mode
+                WHEN EXCLUDED.work_mode <> 'Not specified' THEN EXCLUDED.work_mode
                 ELSE derive_job_work_mode(
                     COALESCE(NULLIF(EXCLUDED.location, ''), job_listings.location),
                     COALESCE(EXCLUDED.title, job_listings.title),

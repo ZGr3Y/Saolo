@@ -37,10 +37,10 @@ INSERT INTO seniority_cases VALUES
     ('jobicy senior',              'Platform Engineer',             '', 'Senior',              NULL, 'Senior',                    'api_native', NULL),
     ('himalayas entry-level',      'Business Development Rep',      '', 'Entry-level',         NULL, 'Junior / Entry',            'api_native', NULL),
     ('himalayas mid-level',        'Medical Virtual Assistant',     '', 'Mid-level',           NULL, 'Mid / Intermediate',        'api_native', NULL),
-    ('jobicy any is ignored',      'Cloud Support Engineer',        '', 'Any',                 NULL, 'Non specificato',           'unclassified', NULL),
+    ('jobicy any is ignored',      'Cloud Support Engineer',        '', 'Any',                 NULL, 'Not specified',           'unclassified', NULL),
     ('jobstream no experience',    'Lagerarbetare',                 '', NULL,                  FALSE, 'Junior / Entry',           'api_native', NULL),
     -- native exec levels are noisy upstream (Jobicy tags ICs as "Director"): title/years decide
-    ('jobicy director on IC',      'Enterprise Account Executive',  '', 'Director',            NULL, 'Non specificato',           'unclassified', NULL),
+    ('jobicy director on IC',      'Enterprise Account Executive',  '', 'Director',            NULL, 'Not specified',           'unclassified', NULL),
     ('jobicy director on VP',      'Vice President of Engineering', '', 'Director',            NULL, 'Manager / Director / Exec', 'title_rule', NULL),
     -- native junior contradicted by an explicit senior title never yields Junior
     ('native junior vs senior',    'Senior Backend Engineer',       '', 'Entry-Level',         NULL, 'Senior',                    'title_rule', NULL),
@@ -66,14 +66,14 @@ INSERT INTO seniority_cases VALUES
     -- senior overrides and false friends never become Junior
     ('junior/senior range',        'Junior/Senior Data Engineer',   '', NULL, NULL, 'Senior', 'title_rule', NULL),
     ('associate director',         'Associate Director, Programmatic', '', NULL, NULL, 'Manager / Director / Exec', 'title_rule', NULL),
-    ('associate counsel',          'Associate Counsel, Privacy',    '', NULL, NULL, 'Non specificato', 'unclassified', NULL),
-    ('executive assistant',        'Executive Assistant, Office of the CTO', '', NULL, NULL, 'Non specificato', 'unclassified', NULL),
-    ('mid-market',                 'Mid-Market Account Executive',  '', NULL, NULL, 'Non specificato', 'unclassified', NULL),
-    ('postgraduate',               'Postgraduate Research Fellow',  '', NULL, NULL, 'Non specificato', 'unclassified', NULL),
+    ('associate counsel',          'Associate Counsel, Privacy',    '', NULL, NULL, 'Not specified', 'unclassified', NULL),
+    ('executive assistant',        'Executive Assistant, Office of the CTO', '', NULL, NULL, 'Not specified', 'unclassified', NULL),
+    ('mid-market',                 'Mid-Market Account Executive',  '', NULL, NULL, 'Not specified', 'unclassified', NULL),
+    ('postgraduate',               'Postgraduate Research Fellow',  '', NULL, NULL, 'Not specified', 'unclassified', NULL),
     ('internship program manager', 'Internship Program Manager',    '', NULL, NULL, 'Manager / Director / Exec', 'title_rule', NULL),
-    ('early career recruiter',     'Early Career Recruiter',        '', NULL, NULL, 'Non specificato', 'unclassified', NULL),
+    ('early career recruiter',     'Early Career Recruiter',        '', NULL, NULL, 'Not specified', 'unclassified', NULL),
     ('student success manager',    'Student Success Manager',       '', NULL, NULL, 'Manager / Director / Exec', 'title_rule', NULL),
-    ('early-stage startup',        'Founding Engineer (Early-Stage Startup)', '', NULL, NULL, 'Non specificato', 'unclassified', NULL),
+    ('early-stage startup',        'Founding Engineer (Early-Stage Startup)', '', NULL, NULL, 'Not specified', 'unclassified', NULL),
     ('stage manager (theatre)',    'Stage Manager',                 '', NULL, NULL, 'Manager / Director / Exec', 'title_rule', NULL),
     ('native entry vs manager',    'Talent Acquisition Project Manager', '', 'Entry-level', NULL, 'Manager / Director / Exec', 'title_rule', NULL),
     ('native entry manager intern','Digital Sales Account Manager Intern', '', 'Entry-level', NULL, 'Junior / Entry', 'api_native', NULL),
@@ -90,9 +90,9 @@ INSERT INTO seniority_cases VALUES
     ('french ans',                 'Commercial', 'Ton profil : 1 à 2 ans d''expérience dans la vente.', NULL, NULL, 'Junior / Entry', 'years_regex', 1),
     ('no experience required',     'Lagerarbetare', 'No prior experience required, full training provided.', NULL, NULL, 'Junior / Entry', 'years_regex', 0),
     -- years_regex ignores company history, minimum age and contract duration
-    ('company history',            'Account Executive', 'Founded over 25 years ago, we have 20 years of experience serving banks. With over 15 years of experience in payments, Acme leads.', NULL, NULL, 'Non specificato', 'unclassified', NULL),
-    ('minimum age',                'Driver', 'Applicants must be 18+ years old. You must be 18 years or older with some experience.', NULL, NULL, 'Non specificato', 'unclassified', NULL),
-    ('contract duration',          'Consultant', 'This is a 2-year contract. 3 year fixed-term role with experience in SAP preferred.', NULL, NULL, 'Non specificato', 'unclassified', NULL),
+    ('company history',            'Account Executive', 'Founded over 25 years ago, we have 20 years of experience serving banks. With over 15 years of experience in payments, Acme leads.', NULL, NULL, 'Not specified', 'unclassified', NULL),
+    ('minimum age',                'Driver', 'Applicants must be 18+ years old. You must be 18 years or older with some experience.', NULL, NULL, 'Not specified', 'unclassified', NULL),
+    ('contract duration',          'Consultant', 'This is a 2-year contract. 3 year fixed-term role with experience in SAP preferred.', NULL, NULL, 'Not specified', 'unclassified', NULL),
     ('age + real years',           'Driver', 'Must be 18 years of age. 3+ years of driving experience.', NULL, NULL, 'Mid / Intermediate', 'years_regex', 3),
     -- title tier beats years tier
     ('title before years',         'Senior Analyst', '1 year of experience.', NULL, NULL, 'Senior', 'title_rule', 1);
@@ -134,10 +134,10 @@ INSERT INTO geo_cases VALUES
     ('g03', 'Support Engineer',             'Remote - Europe Timezone',       NULL,     'Remote',          'Europe'),
     ('g04', 'Sales Representative',         'Anywhere in France',             NULL,     'Remote',          'France'),
     ('g05', 'Product Designer',             'London or remote within the UK', NULL,     'Remote',          'London'),
-    ('g06', 'Office Coordinator',           'Munich Office',                  NULL,     'Non specificato', 'Munich'),
-    ('g07', 'Research Scientist',           'Oxford HQ',                      NULL,     'Non specificato', 'Oxford'),
-    ('g08', 'Partnerships Lead',            'New York, NY',                   NULL,     'Non specificato', 'United States'),
-    ('g09', 'Backend Engineer',             'San Francisco, CA',              NULL,     'Non specificato', 'United States'),
+    ('g06', 'Office Coordinator',           'Munich Office',                  NULL,     'Not specified', 'Munich'),
+    ('g07', 'Research Scientist',           'Oxford HQ',                      NULL,     'Not specified', 'Oxford'),
+    ('g08', 'Partnerships Lead',            'New York, NY',                   NULL,     'Not specified', 'United States'),
+    ('g09', 'Backend Engineer',             'San Francisco, CA',              NULL,     'Not specified', 'United States'),
     ('g10', 'Data Engineer',                'Eindhoven (hybrid)',             NULL,     'Hybrid',          'Eindhoven'),
     ('g11', 'Account Manager',              'France (Remote)',                NULL,     'Remote',          'France'),
     ('g12', 'Solutions Engineer',           'Remote, UAE',                    NULL,     'Remote',          'United Arab Emirates'),
@@ -146,12 +146,12 @@ INSERT INTO geo_cases VALUES
     ('g15', 'Store Associate',              'Paris',                          'onsite', 'Onsite',          'Paris'),
     ('g16', 'Chargé de clientèle',          'Lyon (télétravail)',             NULL,     'Remote',          'Lyon'),
     ('g17', 'Regional Manager',             'Remote, KSA',                    NULL,     'Remote',          'Saudi Arabia'),
-    ('g18', 'Platform Engineer',            'Tel Aviv, IL',                   NULL,     'Non specificato', 'IL'),
-    ('g19', 'Platform Engineer',            'Milano, MI',                     NULL,     'Non specificato', 'MI'),
+    ('g18', 'Platform Engineer',            'Tel Aviv, IL',                   NULL,     'Not specified', 'IL'),
+    ('g19', 'Platform Engineer',            'Milano, MI',                     NULL,     'Not specified', 'MI'),
     ('g20', 'Support Engineer',             'WFH',                            NULL,     'Remote',          'Non specificata'),
     ('g21', 'Support Engineer',             'Distributed - Europe',           NULL,     'Remote',          'Europe'),
-    ('g22', 'Support Engineer',             'Remoteville, Hybridshire',       NULL,     'Non specificato', 'Hybridshire'),
-    ('g23', 'Support Engineer',             'Seattle, WA',                    NULL,     'Non specificato', 'United States');
+    ('g22', 'Support Engineer',             'Remoteville, Hybridshire',       NULL,     'Not specified', 'Hybridshire'),
+    ('g23', 'Support Engineer',             'Seattle, WA',                    NULL,     'Not specified', 'United States');
 
 CREATE TEMP TABLE tech_cases (
     id TEXT, title TEXT, descr TEXT, want TEXT[]
@@ -282,8 +282,8 @@ BEGIN
     -- 3c. Provenance is verifiable: years_regex always carries its years, unclassified carries none.
     SELECT COUNT(*) INTO v_n FROM job_listings
     WHERE (seniority_source = 'years_regex' AND min_years_experience IS NULL)
-       OR (seniority_source = 'unclassified' AND seniority <> 'Non specificato')
-       OR (seniority_source <> 'unclassified' AND seniority = 'Non specificato')
+       OR (seniority_source = 'unclassified' AND seniority <> 'Not specified')
+       OR (seniority_source <> 'unclassified' AND seniority = 'Not specified')
        OR (seniority_source = 'api_native' AND raw_seniority IS NULL AND experience_required IS DISTINCT FROM FALSE);
     IF v_n > 0 THEN
         RAISE EXCEPTION '% listings with inconsistent seniority_source / min_years_experience', v_n;
@@ -348,15 +348,15 @@ def reader(sql, extra=""):
 # 4a. Template variables.
 variables = {v["name"]: v for v in dash["templating"]["list"]}
 want_labels = {
-    "search": "Ricerca", "work_mode": "Modalità Lavoro", "seniority_source": "Origine Seniority",
-    "seniority": "Seniority", "source": "Fonte", "company": "Azienda", "status": "Stato",
-    "salary_band": "Fascia Stipendio",
+    "search": "Search", "work_mode": "Work Mode", "seniority_source": "Seniority Source",
+    "seniority": "Seniority", "source": "Source", "company": "Company", "status": "Status",
+    "salary_band": "Salary Band",
 }
 for name, label in want_labels.items():
     if name not in variables or variables[name].get("label") != label:
         sys.exit(f"Missing dashboard variable {name!r} labelled {label!r}")
 if variables["search"]["type"] != "textbox":
-    sys.exit("Ricerca must be a free-text textbox variable")
+    sys.exit("Search must be a free-text textbox variable")
 for name in ("work_mode", "seniority_source"):
     v = variables[name]
     if v["type"] != "query" or not v.get("multi") or not v.get("includeAll"):
@@ -396,7 +396,7 @@ for col in ("seniority_source", "work_mode"):
     if not re.search(rf"GROUP BY {col}\b", grouped):
         sys.exit(f"Missing distribution panel grouped by {col}")
 table_sql = panels[14]["targets"][0]["rawSql"]
-for col in ('"Modalità Lavoro"', '"Origine Seniority"'):
+for col in ('"Work Mode"', '"Seniority Source"'):
     if col not in table_sql:
         sys.exit(f"Listings table must expose {col}")
 
@@ -468,6 +468,6 @@ if "idx_job_listings_search_tsv" not in plan:
 print(f"Executed {len(queries)} queries x {len(combos)} filter combinations as grafana_reader; "
       f"search narrowed {total} -> {matched}; Junior panels populated; GIN index used.")
 PY
-pass "Dashboard: Ricerca / Modalità Lavoro / Origine Seniority filters, populated Junior panels, GIN search"
+pass "Dashboard: Search / Work Mode / Seniority Source filters, populated Junior panels, GIN search"
 
 echo "ALL CALIBRATION VERIFICATION CHECKS PASSED."

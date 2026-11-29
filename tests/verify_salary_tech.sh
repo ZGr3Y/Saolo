@@ -547,7 +547,7 @@ ROLLBACK;
 SQL
 pass "Live audit: native + text salaries, EUR consistent with rate table, plausible medians, clean companies, discovery"
 
-echo "=== 5. Seam: salary dashboard panels & Fascia Stipendio filter executed as grafana_reader ==="
+echo "=== 5. Seam: salary dashboard panels & Salary Band filter executed as grafana_reader ==="
 psql_owner <<'SQL'
 DO $$
 DECLARE
@@ -556,7 +556,7 @@ BEGIN
     -- Bands use the annual EUR midpoint; lower bounds are inclusive.
     SELECT string_agg(format('(%s,%s)->%s want %s', lo, hi, salary_band_label(lo, hi), want), '; ') INTO v_bad
     FROM (VALUES
-        (NULL::INTEGER, NULL::INTEGER, 'Non dichiarato'), (20000, 39000, '< 30k'), (30000, 30000, '30k-50k'),
+        (NULL::INTEGER, NULL::INTEGER, 'Not disclosed'), (20000, 39000, '< 30k'), (30000, 30000, '30k-50k'),
         (45000, 55000, '50k-80k'), (79999, 79999, '50k-80k'), (80000, 80000, '80k-120k'), (100000, 140000, '120k+')
     ) AS c(lo, hi, want)
     WHERE salary_band_label(lo, hi) IS DISTINCT FROM want;
@@ -571,7 +571,7 @@ import json, re, subprocess, sys
 
 with open("grafana/dashboards/job-market-analytics.json", encoding="utf-8") as f:
     dash = json.load(f)
-BANDS = ["Non dichiarato", "< 30k", "30k-50k", "50k-80k", "80k-120k", "120k+"]
+BANDS = ["Not disclosed", "< 30k", "30k-50k", "50k-80k", "80k-120k", "120k+"]
 
 def reader(sql):
     proc = subprocess.run(
@@ -583,12 +583,12 @@ def reader(sql):
         sys.exit(f"grafana_reader query failed: {proc.stderr}\n{sql}")
     return proc.stdout
 
-# 5a. Fascia Stipendio: multi-value custom variable with the six bands in order.
+# 5a. Salary Band: multi-value custom variable with the six bands in order.
 variables = {v["name"]: v for v in dash["templating"]["list"]}
 band = variables.get("salary_band")
-if not band or band.get("label") != "Fascia Stipendio" or band["type"] != "custom" \
+if not band or band.get("label") != "Salary Band" or band["type"] != "custom" \
         or not band.get("multi") or not band.get("includeAll"):
-    sys.exit("Missing multi-value custom variable salary_band labelled 'Fascia Stipendio'")
+    sys.exit("Missing multi-value custom variable salary_band labelled 'Salary Band'")
 if [o["value"] for o in band.get("options", [])] != BANDS or [b.strip() for b in band["query"].split(",")] != BANDS:
     sys.exit(f"salary_band options must be {BANDS}, got {band.get('query')!r}")
 
@@ -600,24 +600,24 @@ def panel(prefix):
     if len(hits) != 1:
         sys.exit(f"Expected exactly one panel titled {prefix!r}..., got {len(hits)}")
     return hits[0]
-coverage = panel("Copertura stipendio")
-median = panel("Stipendio mediano (EUR/anno)")
-medians = [panel("Stipendio mediano per Seniority"), panel("Stipendio mediano per tecnologia"),
-           panel("Stipendio mediano per Paese / Area")]
-candidates = panel("Tecnologie candidate")
+coverage = panel("Salary coverage")
+median = panel("Median salary (EUR/year)")
+medians = [panel("Median salary by seniority"), panel("Median salary by technology"),
+           panel("Median salary by country / area")]
+candidates = panel("Candidate technologies")
 for p in medians:
     if not re.search(r"HAVING\s+COUNT\([^)]*\)\s*>=\s*5", p["targets"][0]["rawSql"]):
         sys.exit(f"Panel {p['title']!r} must require at least 5 listings per group")
 if "v_tech_candidates" not in candidates["targets"][0]["rawSql"]:
     sys.exit("Candidates panel must read v_tech_candidates")
-if '"Stipendio (EUR/anno)"' not in panels[14]["targets"][0]["rawSql"]:
-    sys.exit("Listings table must expose a 'Stipendio (EUR/anno)' column")
+if '"Salary (EUR/year)"' not in panels[14]["targets"][0]["rawSql"]:
+    sys.exit("Listings table must expose a 'Salary (EUR/year)' column")
 unfiltered = {100, 15, candidates["id"]}
 for pid, p in panels.items():
     if pid in unfiltered:
         continue
     if "salary_band IN (${salary_band:sqlstring})" not in p["targets"][0]["rawSql"]:
-        sys.exit(f"Panel {pid} ({p['title']}) ignores the Fascia Stipendio filter")
+        sys.exit(f"Panel {pid} ({p['title']}) ignores the Salary Band filter")
 
 # 5c. Every panel and variable query runs as grafana_reader across band combinations.
 def all_values(col):
@@ -643,7 +643,7 @@ def substitute(sql, search="", status="active", **overrides):
 
 queries = [v["query"] for v in dash["templating"]["list"] if v.get("type") == "query"]
 queries += [p["targets"][0]["rawSql"] for p in panels.values() if p.get("targets")]
-combos = [dict(), dict(salary_band=["Non dichiarato"]), dict(salary_band=["50k-80k"]),
+combos = [dict(), dict(salary_band=["Not disclosed"]), dict(salary_band=["50k-80k"]),
           dict(salary_band=["120k+"], search="python"), dict(salary_band=["< 30k", "30k-50k"], status="removed"),
           dict(salary_band=["' OR '1'='1"])]
 for combo in combos:
@@ -656,12 +656,12 @@ def first_num(sql):
     out = reader(sql).strip().splitlines()
     return float(out[0].split("|")[-1]) if out and out[0].split("|")[-1] != "" else None
 cov_all = first_num(substitute(coverage["targets"][0]["rawSql"]))
-cov_none = first_num(substitute(coverage["targets"][0]["rawSql"], salary_band=["Non dichiarato"]))
+cov_none = first_num(substitute(coverage["targets"][0]["rawSql"], salary_band=["Not disclosed"]))
 med_band = first_num(substitute(median["targets"][0]["rawSql"], salary_band=["50k-80k"]))
 if cov_all is None or not 0 < cov_all < 100:
     sys.exit(f"Salary coverage on real data should be strictly between 0 and 100%, got {cov_all}")
 if cov_none not in (0, None):
-    sys.exit(f"Coverage with only 'Non dichiarato' must be 0, got {cov_none}")
+    sys.exit(f"Coverage with only 'Not disclosed' must be 0, got {cov_none}")
 if med_band is None or not 50000 <= med_band < 80000:
     sys.exit(f"Median within band 50k-80k must lie in [50000, 80000), got {med_band}")
 for p in medians + [candidates]:
@@ -670,6 +670,6 @@ for p in medians + [candidates]:
 print(f"Executed {len(queries)} queries x {len(combos)} band combinations as grafana_reader; "
       f"coverage {cov_all:.1f}%, median in 50k-80k band {med_band:.0f} EUR/year.")
 PY
-pass "Dashboard: Fascia Stipendio on every listing panel, salary medians with minimum sample, candidates panel"
+pass "Dashboard: Salary Band on every listing panel, salary medians with minimum sample, candidates panel"
 
 echo "ALL SALARY & TECHNOLOGY VERIFICATION CHECKS PASSED."
