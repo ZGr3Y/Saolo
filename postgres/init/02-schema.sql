@@ -55,6 +55,7 @@ ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS salary_source TEXT;
 ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS salary_min_eur_year INTEGER;
 ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS salary_max_eur_year INTEGER;
 ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS skill_terms TEXT[];
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS role_domain TEXT NOT NULL DEFAULT 'Non-IT';
 
 -- Normalize legacy NULL removed/removed_at/board/whitespace before enforcing CHECK constraints.
 UPDATE job_listings
@@ -145,6 +146,11 @@ BEGIN
         ALTER TABLE job_listings
             ADD CONSTRAINT chk_job_listings_seniority_source
             CHECK (seniority_source IN ('api_native', 'title_rule', 'years_regex', 'unclassified'));
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_job_listings_role_domain') THEN
+        ALTER TABLE job_listings
+            ADD CONSTRAINT chk_job_listings_role_domain
+            CHECK (role_domain IN ('IT', 'Non-IT'));
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_job_listings_salary') THEN
         ALTER TABLE job_listings
@@ -302,6 +308,18 @@ SET
 FROM ingestion_checkpoints c
 WHERE (s.source_key = 'greenhouse:gitlab' AND c.source = 'greenhouse')
    OR (s.source_key = 'jobstream' AND c.source = 'jobstream');
+
+-- Per-source daily ingestion coverage log (keyed by Europe/Rome calendar day).
+CREATE TABLE IF NOT EXISTS ingestion_source_daily_status (
+    report_date DATE NOT NULL,
+    source_key TEXT NOT NULL REFERENCES ingestion_sources(source_key) ON DELETE CASCADE,
+    success_runs INTEGER NOT NULL DEFAULT 0 CHECK (success_runs >= 0),
+    error_runs INTEGER NOT NULL DEFAULT 0 CHECK (error_runs >= 0),
+    last_status TEXT NOT NULL,
+    last_error TEXT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (report_date, source_key)
+);
 
 -- 4b. Versioned currency rates used to normalize salaries to EUR. Indicative reference rates:
 -- edit a row (or add a currency) and run SELECT refresh_job_listings_derived(); to re-normalize.
@@ -699,6 +717,114 @@ BEGIN
 END;
 $$;
 
+-- Deterministic IT vs Non-IT role domain classifier.
+-- Classifies from title (+ structured IT department fallback for generic technical/intern
+-- titles) and NEVER inspects description technology mentions so non-IT roles that merely
+-- mention software products (e.g. Sales with Salesforce/Python) stay 'Non-IT'.
+CREATE OR REPLACE FUNCTION classify_job_role_domain(
+    p_title TEXT,
+    p_department TEXT DEFAULT NULL
+)
+RETURNS TEXT
+LANGUAGE plpgsql
+IMMUTABLE
+PARALLEL SAFE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_title TEXT;
+    v_dept TEXT;
+    c_role_nouns CONSTANT TEXT := '\m(engineers?|developers?|programmers?|architects?|analysts?|scientists?|administrators?|admins?|technicians?|specialists?|interns?|internships?|trainees?|apprentices?)\M';
+    c_veto_title CONSTANT TEXT :=
+        '\m('
+        || 'sales|pre-?sales|presales|sdr|bdr|alliances?|partnerships?|revops|commercial|fundrais\w*|\w*vertrieb\w*'
+        || '|business\s+develop\w*|account\s+(?:executive|manager|director|lead|coordinator|specialist|associate|rep\w*)|accountmanagement|key\s+account'
+        || '|revenue\s+(?:operations|systems|analytics)|customer\s+(?:success|support|service|experience|care|insights|operations)|call\s+center|booking\s+manager\w*|kaufmann\w*|kauffrau\w*'
+        || '|marketing\w*|markom|copywrit\w*|seo|sem'
+        || '|content\s+(?:creator\w*|creation|management|market\w*|strateg\w*|writ\w*|specialist\w*)|creative\s+(?:content|strategist)|social\s+media|influencer\s+manager|artist\s+manager'
+        || '|brand|communications?|demand\s+generation|campaigns?|public\s+relations|studio\s+et\s+collection|audience\s+development|design\s+(?:researcher|manager)|design\s+system'
+        || '|recruit\w*|human\s+resources|hrm|rh|ressources\s+humaines|hr\s+systems'
+        || '|talent\s+(?:acquisition|operations|scientist|analytics|partner|specialist|coordinator|sourc\w*)|people\s*(?:&|and)?\s*(?:culture|operations|analytics|partner)|compensation\s*(?:&|and)?\s*benefits'
+        || '|founder''?s\s+associate|office\s+(?:coordination|management|coordinator|&\s*team|admin\w*)|executive\s+assistant|administrative|administrativo|asistente\s+administrativo|admissions\s+coordinator|geschäftsführung'
+        || '|accounts\s+(?:payable|receivable)|accountant\w*|accounting|bookkeep\w*|payroll|tax|transfer\s+pricing'
+        || '|financial\s+(?:crime|risk|analyst|controller|advisor|planning)|fund\s+administration|asset\s+management|credit\s+operations|royalty\s+operations|merchant\s+operations|fraud\s+operations'
+        || '|legal|counsel|counselor|attorney|lawyer|paralegal|regulatory'
+        || '|procurement|supply\s+chain|warehouse|logistics|lagerarbetare|quantity\s+surveyor'
+        || '|clinical\s+research|assistant\s+cra|medical\s+writing|medical\s+research|home\s+health|mental\s+health|rn'
+        || '|r[eé]novation\s+[eé]nerg[eé]tique|stockage\s+d''?[eé]nergie|energy\s+efficiency|m[eé]thodes\s+industrielles|combustion|physical\s+safety'
+        || '|fitting\s*&\s*quality|supplier\s+quality|ads\s+quality|clinical\s+quality|quality\s+(?:evaluator|inspector|rater|control\s+analyst)'
+        || '|language\s+specialist|ai\s+trainers?'
+        || ')\M';
+    c_it_sw CONSTANT TEXT :=
+        '\m(?:'
+        || '(?:software|sw|back[- ]?end|front[- ]?end|full[- ]?stack|fullstack|web|mobile|ios|android|embedded|firmware|application|applications|systems?|platform|api|integrations?'
+        || '|python|java|javascript|typescript|golang|rust|php|ruby|kotlin|scala|elixir|clojure|haskell|react|vue(?:\.?js)?|angular|node(?:\.?js)?|next(?:\.?js)?|django|fastapi|spring\s*boot|laravel|flutter|linux|kubernetes|k8s|docker|terraform|ansible|aws|azure|gcp|sql|postgres(?:ql)?|mysql|redis|mongodb|kafka|spark|snowflake|databricks|airflow|dbt)\s+(?:[/&,-]\s*)?(?:engineers?|engineering|developers?|developing|programmers?|architects?|interns?|internships?|trainees?|apprentices?)'
+        || '|(?:software|sw|back[- ]?end|front[- ]?end|full[- ]?stack|fullstack|web|mobile|ios|android|embedded|firmware|application|applications|platform|api|python|java|javascript|typescript|golang|go|rust|php|ruby|kotlin|swift|scala|elixir|clojure|haskell|react|vue(?:\.?js)?|angular|node(?:\.?js)?|next(?:\.?js)?|django|fastapi|spring\s*boot|laravel|flutter|linux|kubernetes|k8s|docker|terraform|ansible|aws|azure|gcp|sql|postgres(?:ql)?|mysql|redis|mongodb|kafka|spark|snowflake|databricks|airflow|dbt)\s+(?:\w+\s+){0,2}(?:engineers?|developers?|programmers?|architects?)'
+        || '|softwareentwickler\w*|anwendungsentwickler\w*|webentwickler\w*|systemutvecklare|mjukvaruutvecklare|fachinformatiker\w*|sviluppatore\s+(?:software|web|full[- ]?stack|back[- ]?end|front[- ]?end)|d[eé]veloppeur\w*\s+(?:logiciel|web|ia|ai|data|full|back|front|mobile|informatique)'
+        || '|(?:software|sw)\s+dev|developers?'
+        || '|(?:3d\s+graphics|3d\s+vision|flight\s+control|gnc|inertial\s+navigation|drone\s+system\s+validation|terrain\s+following)\M.*\m(?:engineers?|interns?|internships?|developers?)'
+        || '|(?:interns?|internships?|stage|stagiaire|werkstudent\w*|trainee)\M.*\m(?:3d\s+graphics|3d\s+vision|flight\s+control|gnc|inertial\s+navigation|drone\s+system\s+validation|terrain\s+following)'
+        || ')\M';
+    c_it_punct_stack CONSTANT TEXT :=
+        '(?:^|[^[:alnum:]_])(?:c\+\+|c#|\.net)\s+(?:[/&,-]\s*)?(?:\w+\s+){0,2}(?:engineers?|engineering|developers?|programmers?|architects?|interns?|internships?|trainees?|apprentices?)\M';
+    c_it_data CONSTANT TEXT :=
+        '\m(?:'
+        || 'data\s+(?:engineers?|engineering|scientists?|science|analysts?|architects?|developers?|platform|infra\w*)|business\s+data\s+analysts?|bi\s+(?:analysts?|developers?|engineers?)|business\s+intelligence\s*(?:analysts?|developers?|engineers?|interns?|internships?|trainees?)?'
+        || '|analytics\s+(?:engineers?|engineering|analysts?|developers?|scientists?|graduates?|interns?|internships?)|ai\s*(?:/|&|and)?\s*ml\s+(?:engineers?|developers?|scientists?|architects?|interns?|internships?)|ai\s+(?:engineers?|developers?|scientists?|architects?|systems?)|ml\s+(?:engineers?|developers?|scientists?|architects?)|machine\s+learning\s+(?:engineers?|developers?|scientists?|architects?|interns?|internships?)|data\s*&\s*(?:bi|ai|analytics)\s*(?:interns?|internships?|engineers?|analysts?|trainees?)?'
+        || '|analytics\M.*\m(?:graduate|intern|internship|trainee|engineer|developer|analyst|scientist)'
+        || '|(?:intern|internship|stage|stagiaire|werkstudent\w*|trainee)\M.*\m(?:generative\s+ai|stable\s+diffusion|machine\s+learning|deep\s+learning|data\s+science|data\s+engineering|llm\w*|ai/ml|mlops)'
+        || ')\M';
+    c_it_infra CONSTANT TEXT :=
+        '\m(?:'
+        || '(?:cloud|devops|devsecops|mlops|site\s+reliability|sre|infrastructure|network|networks|security|cybersecurity|infosec|appsec|secops|it\s+security|database|dba|qa|quality\s+assurance|software\s+quality|test|testing|automation|sdet|it\s+support|it\s+infrastructure|technical\s+support|tech\s+support|desktop\s+support|application\s+support|production\s+support|release|build)\s+(?:[/&,-]\s*)?(?:engineers?|engineering|developers?|architects?|specialists?|administrators?|admins?|analysts?|technicians?|interns?|internships?|trainees?|apprentices?)'
+        || '|(?:cloud|devops|devsecops|mlops|site\s+reliability|sre|infrastructure|network|networks|security|cybersecurity|infosec|appsec|secops|database|dba|qa|quality\s+assurance|quality|test|testing|automation|sdet|support|implementation|integrations?|release|build)\s+(?:\w+\s+){0,2}(?:engineers?|developers?|architects?)'
+        || '|(?:security|cybersecurity|infosec|appsec|secops|implementation|integrations?)\s+(?:\w+\s+){0,2}(?:analysts?|specialists?|administrators?|admins?|technicians?)'
+        || '|sysadmin|system\s+administrator|systems\s+administrator|helpdesk|help\s+desk|service\s+desk|pentester|penetration\s+tester|soc\s+analyst|it\s+apprentice|it\s+admin\w*|it\s+specialist|it\s+consultant|it\s+technician|it\s+engineer|it\s+analyst|it\s+architect|informationssicherheits\w*|it[- ]sicherheits\w*|cyber\s*security'
+        || ')\M';
+BEGIN
+    v_title := LOWER(BTRIM(regexp_replace(
+        replace(replace(replace(replace(replace(COALESCE(p_title, ''), chr(160), ' '), chr(8217), ''''), chr(8216), ''''), '&amp;', '&'), '&#38;', '&'),
+        '\s+', ' ', 'g'
+    )));
+    v_dept := LOWER(BTRIM(regexp_replace(
+        replace(replace(replace(replace(replace(COALESCE(p_department, ''), chr(160), ' '), chr(8217), ''''), chr(8216), ''''), '&amp;', '&'), '&#38;', '&'),
+        '\s+', ' ', 'g'
+    )));
+
+    IF v_title = '' AND v_dept = '' THEN
+        RETURN 'Non-IT';
+    END IF;
+
+    -- 1. Non-IT veto first: commercial/sales/GTM, marketing/content/communications,
+    -- HR/talent/admin, legal/regulatory/financial-ops (never bare 'finance'), physical/clinical/AI-trainer.
+    IF v_title ~ c_veto_title
+       OR (v_title ~ '\mcompliance\M'
+           AND (v_title !~ '\m(security|cybersecurity|infosec|appsec|secops|devsecops)\M'
+                OR v_title ~ '\m(aml|regulatory|product\s+compliance|coding\s+compliance|auditor|officer)\M')) THEN
+        RETURN 'Non-IT';
+    END IF;
+
+    -- 2. Positive IT role families (EN/DE/FR/SV/NL/IT).
+    IF v_title ~ c_it_sw
+       OR v_title ~ c_it_punct_stack
+       OR v_title ~ c_it_data
+       OR v_title ~ '^analytics\M'
+       OR v_title ~ c_it_infra THEN
+        RETURN 'IT';
+    END IF;
+
+    -- 3. Structured IT department fallback for generic engineering/intern/analyst titles.
+    IF v_dept ~ '\m(it|engineering|development|software|data|analytics|security|sec\s+engineering|infrastructure|devops|platform|platforms|cloud|sre|tech|technology|r&d|research\s*&\s*development|enterprise\s+applications|ai\s+engineering|architecture\s+engineering)\M'
+       AND v_dept !~ '\m(sales|commercial|marketing|talent|people|hr|human\s+resources|finance|legal|compliance|regulatory|customer\s+success|customer\s+support|supply\s+chain|operations\s+and\s+business|field\s+operations|merchant\s+operations|advertising|content)\M'
+       AND v_title ~ c_role_nouns THEN
+        RETURN 'IT';
+    END IF;
+
+    RETURN 'Non-IT';
+END;
+$$;
+
 -- Employer names: strip registry-number prefixes some boards prepend
 -- ("200510503Z Thermo Fisher Scientific Pte. Ltd." -> "Thermo Fisher Scientific Pte. Ltd.").
 CREATE OR REPLACE FUNCTION normalize_company_name(p_company TEXT)
@@ -1010,6 +1136,7 @@ BEGIN
     IF TG_OP = 'INSERT'
        OR NEW.source IS DISTINCT FROM OLD.source
        OR NEW.title IS DISTINCT FROM OLD.title
+       OR NEW.department IS DISTINCT FROM OLD.department
        OR NEW.company IS DISTINCT FROM OLD.company
        OR NEW.location IS DISTINCT FROM OLD.location
        OR NEW.description IS DISTINCT FROM OLD.description
@@ -1030,6 +1157,7 @@ BEGIN
             END
         );
         NEW.country_or_area := derive_job_country_or_area(NEW.source, NEW.location);
+        NEW.role_domain := classify_job_role_domain(NEW.title, NEW.department);
         v_clean_desc := COALESCE(clean_job_text(COALESCE(NEW.description, '')), '');
 
         SELECT c.seniority, c.seniority_source, c.min_years_experience
@@ -1097,6 +1225,7 @@ BEGIN
             s.salary_min_eur_year, s.salary_max_eur_year,
             extract_skill_terms(d.clean_desc) AS skill_terms,
             derive_job_country_or_area(j.source, j.location) AS country_or_area,
+            classify_job_role_domain(j.title, j.department) AS role_domain,
             CASE
                 WHEN j.work_mode = 'Not specified' THEN derive_job_work_mode(j.location, j.title, NULL)
                 ELSE j.work_mode
@@ -1114,6 +1243,7 @@ BEGIN
         min_years_experience = calc.min_years_experience,
         country_or_area = calc.country_or_area,
         work_mode = calc.work_mode,
+        role_domain = calc.role_domain,
         company = calc.company,
         salary_min = calc.salary_min,
         salary_max = calc.salary_max,
@@ -1126,11 +1256,11 @@ BEGIN
     FROM calc
     WHERE j.source = calc.source
       AND j.source_id = calc.source_id
-      AND (j.seniority, j.seniority_source, j.min_years_experience, j.country_or_area, j.work_mode, j.company,
+      AND (j.seniority, j.seniority_source, j.min_years_experience, j.country_or_area, j.work_mode, j.role_domain, j.company,
            j.salary_min, j.salary_max, j.salary_currency, j.salary_period, j.salary_source,
            j.salary_min_eur_year, j.salary_max_eur_year, j.skill_terms)
           IS DISTINCT FROM
-          (calc.seniority, calc.seniority_source, calc.min_years_experience, calc.country_or_area, calc.work_mode, calc.company,
+          (calc.seniority, calc.seniority_source, calc.min_years_experience, calc.country_or_area, calc.work_mode, calc.role_domain, calc.company,
            calc.salary_min, calc.salary_max, calc.salary_currency, calc.salary_period, calc.salary_source,
            calc.salary_min_eur_year, calc.salary_max_eur_year, calc.skill_terms);
 
@@ -1454,6 +1584,50 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION record_ingestion_source_daily_status(
+    p_source_key TEXT,
+    p_status TEXT,
+    p_error TEXT DEFAULT NULL
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_report_date DATE := (NOW() AT TIME ZONE 'Europe/Rome')::date;
+    v_status TEXT := COALESCE(NULLIF(BTRIM(p_status), ''), 'ok');
+    v_err TEXT;
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM ingestion_sources WHERE source_key = p_source_key) THEN
+        RETURN;
+    END IF;
+
+    IF v_status = 'error' THEN
+        v_err := LEFT(COALESCE(NULLIF(BTRIM(p_error), ''), 'Unknown ingestion error'), 1000);
+        INSERT INTO ingestion_source_daily_status (
+            report_date, source_key, success_runs, error_runs, last_status, last_error, updated_at
+        )
+        VALUES (v_report_date, p_source_key, 0, 1, 'error', v_err, NOW())
+        ON CONFLICT (report_date, source_key) DO UPDATE SET
+            error_runs = ingestion_source_daily_status.error_runs + 1,
+            last_status = 'error',
+            last_error = EXCLUDED.last_error,
+            updated_at = NOW();
+    ELSE
+        INSERT INTO ingestion_source_daily_status (
+            report_date, source_key, success_runs, error_runs, last_status, last_error, updated_at
+        )
+        VALUES (v_report_date, p_source_key, 1, 0, v_status, NULL, NOW())
+        ON CONFLICT (report_date, source_key) DO UPDATE SET
+            success_runs = ingestion_source_daily_status.success_runs + 1,
+            last_status = EXCLUDED.last_status,
+            last_error = NULL,
+            updated_at = NOW();
+    END IF;
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION advance_jobstream_checkpoint(
     p_max_event_ts TIMESTAMPTZ,
     p_run_started_at TIMESTAMPTZ,
@@ -1496,6 +1670,10 @@ BEGIN
         consecutive_failures = 0
     WHERE s.source_key = 'jobstream'
     RETURNING s.source_key, s.last_checkpoint, s.last_status, s.last_count, s.total_runs;
+
+    IF FOUND THEN
+        PERFORM record_ingestion_source_daily_status('jobstream', 'ok', NULL);
+    END IF;
 END;
 $$;
 
@@ -1518,6 +1696,10 @@ BEGIN
         last_error_at = NOW(),
         last_error = LEFT(COALESCE(NULLIF(BTRIM(p_error), ''), 'Unknown ingestion error'), 1000)
     WHERE source_key = p_source_key;
+
+    IF FOUND THEN
+        PERFORM record_ingestion_source_daily_status(p_source_key, 'error', p_error);
+    END IF;
 END;
 $$;
 
@@ -1543,6 +1725,10 @@ BEGIN
         total_runs = total_runs + 1,
         consecutive_failures = 0
     WHERE source_key = p_source_key;
+
+    IF FOUND THEN
+        PERFORM record_ingestion_source_daily_status(p_source_key, 'ok', NULL);
+    END IF;
 END;
 $$;
 
@@ -1568,6 +1754,10 @@ BEGIN
         http_304_hits = http_304_hits + 1,
         consecutive_failures = 0
     WHERE source_key = p_source_key;
+
+    IF FOUND THEN
+        PERFORM record_ingestion_source_daily_status(p_source_key, 'not_modified', NULL);
+    END IF;
 END;
 $$;
 
@@ -2240,6 +2430,7 @@ SELECT
     j.min_years_experience,
     j.seniority,
     j.seniority_source,
+    j.role_domain,
     j.salary_min,
     j.salary_max,
     j.salary_currency,
@@ -2263,6 +2454,7 @@ WITH raw_tokens AS (
         j.seniority,
         j.seniority_source,
         j.work_mode,
+        j.role_domain,
         j.removed,
         j.first_seen,
         j.published_at,
@@ -2287,6 +2479,7 @@ SELECT
     seniority,
     seniority_source,
     work_mode,
+    role_domain,
     removed,
     first_seen,
     published_at,
@@ -2308,6 +2501,7 @@ SELECT
     j.seniority,
     j.seniority_source,
     j.work_mode,
+    j.role_domain,
     j.removed,
     j.first_seen,
     j.published_at,
@@ -2346,6 +2540,7 @@ SELECT
     j.seniority,
     j.seniority_source,
     j.work_mode,
+    j.role_domain,
     j.country_or_area,
     j.location,
     COALESCE(string_agg(td.tech_name, ', ' ORDER BY td.tech_name), '') AS technologies,
@@ -2454,10 +2649,233 @@ WHERE NOT EXISTS (
       AND CASE WHEN td.case_sensitive THEN terms.term ~ td.match_regex ELSE terms.term ~* td.match_regex END
 );
 
+-- 9b. Daily Junior IT cohort, per-technology mention counts, and source coverage read APIs.
+-- All dates use closed/half-open calendar boundaries in Europe/Rome and include both active and
+-- removed rows so historical daily counts match Grafana when Status = All.
+CREATE OR REPLACE FUNCTION get_daily_source_coverage(
+    p_report_date DATE DEFAULT ((NOW() AT TIME ZONE 'Europe/Rome')::date - 1)
+)
+RETURNS TABLE (
+    report_date DATE,
+    sources_enabled INTEGER,
+    sources_covered INTEGER,
+    coverage_status TEXT,
+    incomplete_sources TEXT[]
+)
+LANGUAGE sql
+STABLE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+    WITH params AS (
+        SELECT
+            COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1) AS report_date,
+            (COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1)::timestamp AT TIME ZONE 'Europe/Rome') AS day_start,
+            ((COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1) + 1)::timestamp AT TIME ZONE 'Europe/Rome') AS day_end
+    ),
+    per_source AS (
+        SELECT
+            s.source_key,
+            COALESCE(
+                CASE
+                    WHEN ds.source_key IS NOT NULL THEN
+                        (ds.success_runs > 0 AND ds.last_status <> 'error')
+                    ELSE
+                        NOT COALESCE(
+                            s.last_status = 'error'
+                            AND s.last_error_at >= p.day_start
+                            AND s.last_error_at < p.day_end,
+                            FALSE
+                        )
+                        AND COALESCE(
+                            (s.last_success_at >= p.day_start AND s.last_success_at < p.day_end)
+                            OR EXISTS (
+                                SELECT 1
+                                FROM job_listings j
+                                WHERE j.source = s.connector
+                                  AND (s.board_token = '' OR j.source_board = s.board_token)
+                                  AND j.first_seen >= p.day_start
+                                  AND j.first_seen < p.day_end
+                            ),
+                            FALSE
+                        )
+                END,
+                FALSE
+            ) AS is_covered
+        FROM params p
+        JOIN ingestion_sources s ON s.enabled IS TRUE
+        LEFT JOIN ingestion_source_daily_status ds
+          ON ds.report_date = p.report_date
+         AND ds.source_key = s.source_key
+    )
+    SELECT
+        p.report_date,
+        COUNT(ps.source_key)::INTEGER AS sources_enabled,
+        COUNT(ps.source_key) FILTER (WHERE ps.is_covered IS TRUE)::INTEGER AS sources_covered,
+        CASE
+            WHEN COUNT(ps.source_key) > 0
+             AND COUNT(ps.source_key) FILTER (WHERE ps.is_covered IS TRUE) = COUNT(ps.source_key)
+                THEN 'complete'
+            ELSE 'incomplete'
+        END AS coverage_status,
+        COALESCE(
+            array_agg(ps.source_key ORDER BY ps.source_key)
+                FILTER (WHERE ps.source_key IS NOT NULL AND ps.is_covered IS NOT TRUE),
+            ARRAY[]::TEXT[]
+        ) AS incomplete_sources
+    FROM params p
+    LEFT JOIN per_source ps ON TRUE
+    GROUP BY p.report_date;
+$$;
+
+CREATE OR REPLACE FUNCTION get_daily_junior_it_tech_counts(
+    p_report_date DATE DEFAULT ((NOW() AT TIME ZONE 'Europe/Rome')::date - 1)
+)
+RETURNS TABLE (
+    report_date DATE,
+    tech_name TEXT,
+    category TEXT,
+    mention_count INTEGER,
+    cohort_size INTEGER,
+    is_majority BOOLEAN,
+    tech_rank INTEGER
+)
+LANGUAGE sql
+STABLE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+    WITH params AS (
+        SELECT
+            COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1) AS report_date,
+            (COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1)::timestamp AT TIME ZONE 'Europe/Rome') AS day_start,
+            ((COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1) + 1)::timestamp AT TIME ZONE 'Europe/Rome') AS day_end
+    ),
+    cohort AS (
+        SELECT DISTINCT j.source, j.source_id
+        FROM params p
+        JOIN v_job_listings_enriched j
+          ON j.seniority = 'Junior / Entry'
+         AND j.role_domain = 'IT'
+         AND j.first_seen >= p.day_start
+         AND j.first_seen < p.day_end
+    ),
+    cohort_tot AS (
+        SELECT COUNT(*)::INTEGER AS cohort_size
+        FROM cohort
+    )
+    SELECT
+        p.report_date,
+        vt.tech_name,
+        vt.category,
+        COUNT(DISTINCT (vt.source, vt.source_id))::INTEGER AS mention_count,
+        ct.cohort_size,
+        (COUNT(DISTINCT (vt.source, vt.source_id)) * 2 > ct.cohort_size) AS is_majority,
+        DENSE_RANK() OVER (ORDER BY COUNT(DISTINCT (vt.source, vt.source_id)) DESC)::INTEGER AS tech_rank
+    FROM params p
+    CROSS JOIN cohort_tot ct
+    JOIN v_job_technologies vt
+      ON EXISTS (
+          SELECT 1
+          FROM cohort c
+          WHERE c.source = vt.source AND c.source_id = vt.source_id
+      )
+    GROUP BY p.report_date, vt.tech_name, vt.category, ct.cohort_size
+    ORDER BY mention_count DESC, vt.tech_name ASC;
+$$;
+
+CREATE OR REPLACE FUNCTION get_daily_junior_it_cohort_summary(
+    p_report_date DATE DEFAULT ((NOW() AT TIME ZONE 'Europe/Rome')::date - 1)
+)
+RETURNS TABLE (
+    report_date DATE,
+    timezone TEXT,
+    cohort_size INTEGER,
+    listings_with_tech INTEGER,
+    listings_without_tech INTEGER,
+    sources_enabled INTEGER,
+    sources_covered INTEGER,
+    coverage_status TEXT,
+    incomplete_sources TEXT[],
+    technologies JSONB
+)
+LANGUAGE sql
+STABLE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+    WITH params AS (
+        SELECT
+            COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1) AS report_date,
+            (COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1)::timestamp AT TIME ZONE 'Europe/Rome') AS day_start,
+            ((COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1) + 1)::timestamp AT TIME ZONE 'Europe/Rome') AS day_end
+    ),
+    cohort AS (
+        SELECT DISTINCT j.source, j.source_id
+        FROM params p
+        JOIN v_job_listings_enriched j
+          ON j.seniority = 'Junior / Entry'
+         AND j.role_domain = 'IT'
+         AND j.first_seen >= p.day_start
+         AND j.first_seen < p.day_end
+    ),
+    counts AS (
+        SELECT
+            COUNT(*)::INTEGER AS cohort_size,
+            COUNT(*) FILTER (
+                WHERE EXISTS (
+                    SELECT 1
+                    FROM v_job_technologies vt
+                    WHERE vt.source = c.source AND vt.source_id = c.source_id
+                )
+            )::INTEGER AS listings_with_tech
+        FROM cohort c
+    ),
+    cov AS (
+        SELECT cov_row.*
+        FROM params p
+        CROSS JOIN LATERAL get_daily_source_coverage(p.report_date) cov_row
+    ),
+    techs AS (
+        SELECT
+            COALESCE(
+                jsonb_agg(
+                    jsonb_build_object(
+                        'tech_name', t.tech_name,
+                        'category', t.category,
+                        'mention_count', t.mention_count,
+                        'cohort_size', t.cohort_size,
+                        'is_majority', t.is_majority,
+                        'tech_rank', t.tech_rank
+                    )
+                    ORDER BY t.mention_count DESC, t.tech_name ASC
+                ),
+                '[]'::jsonb
+            ) AS technologies
+        FROM params p
+        CROSS JOIN LATERAL get_daily_junior_it_tech_counts(p.report_date) t
+    )
+    SELECT
+        cov.report_date,
+        'Europe/Rome'::TEXT AS timezone,
+        cnt.cohort_size,
+        cnt.listings_with_tech,
+        (cnt.cohort_size - cnt.listings_with_tech) AS listings_without_tech,
+        cov.sources_enabled,
+        cov.sources_covered,
+        cov.coverage_status,
+        cov.incomplete_sources,
+        techs.technologies
+    FROM counts cnt
+    CROSS JOIN cov
+    CROSS JOIN techs;
+$$;
+
 -- 10. Read-only privileges for Grafana reader.
 GRANT SELECT ON job_listings TO grafana_reader;
 GRANT SELECT ON ingestion_checkpoints TO grafana_reader;
 GRANT SELECT ON ingestion_sources TO grafana_reader;
+GRANT SELECT ON ingestion_source_daily_status TO grafana_reader;
 GRANT SELECT ON tech_dictionary TO grafana_reader;
 GRANT SELECT ON currency_rates TO grafana_reader;
 GRANT SELECT ON job_technologies TO grafana_reader;

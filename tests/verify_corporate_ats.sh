@@ -452,6 +452,7 @@ def substitute(raw_sql, companies="'GitLab','Adyen','Spotify'"):
     s = s.replace("${seniority:sqlstring}", "'Senior','Junior / Entry','Mid / Intermediate','Not specified'")
     s = s.replace("${seniority_source:sqlstring}", "'api_native','title_rule','years_regex','unclassified'")
     s = s.replace("${work_mode:sqlstring}", "'Remote','Hybrid','Onsite','Not specified'")
+    s = s.replace("${role_domain:sqlstring}", "'IT','Non-IT'")
     s = s.replace("${salary_band:sqlstring}", "'Not disclosed','< 30k','30k-50k','50k-80k','80k-120k','120k+'")
     s = s.replace("${search:sqlstring}", "''")
     s = s.replace("${status:sqlstring}", "'active'")

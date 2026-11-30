@@ -351,15 +351,15 @@ def reader(sql, extra=""):
 variables = {v["name"]: v for v in dash["templating"]["list"]}
 want_labels = {
     "search": "Search", "work_mode": "Work Mode", "seniority_source": "Seniority Source",
-    "seniority": "Seniority", "source": "Source", "company": "Company", "status": "Status",
-    "salary_band": "Salary Band",
+    "role_domain": "Role Domain", "seniority": "Seniority", "source": "Source",
+    "company": "Company", "status": "Status", "salary_band": "Salary Band",
 }
 for name, label in want_labels.items():
     if name not in variables or variables[name].get("label") != label:
         sys.exit(f"Missing dashboard variable {name!r} labelled {label!r}")
 if variables["search"]["type"] != "textbox":
     sys.exit("Search must be a free-text textbox variable")
-for name in ("work_mode", "seniority_source"):
+for name in ("work_mode", "seniority_source", "role_domain"):
     v = variables[name]
     if v["type"] != "query" or not v.get("multi") or not v.get("includeAll"):
         sys.exit(f"{name} must be a multi-value query variable with All")
@@ -383,7 +383,7 @@ for pid, p in panels.items():
     for m in re.finditer(r"\$\{([^}]+)\}", sql):
         if not m.group(1).endswith(":sqlstring"):
             sys.exit(f"Unescaped template variable ${{{m.group(1)}}} in panel {pid}")
-    required = ["source", "company", "work_mode", "seniority_source"]
+    required = ["source", "company", "work_mode", "seniority_source", "role_domain"]
     if pid not in junior_panels:
         required.append("seniority")
     for var in required:
@@ -407,7 +407,7 @@ def all_values(col):
     rows = reader(f"SELECT DISTINCT {col} FROM v_job_listings_enriched ORDER BY 1;\n").splitlines()
     return ",".join("'" + r.replace("'", "''") + "'" for r in rows)
 
-ALL = {name: all_values(name) for name in ("source", "company", "seniority", "work_mode", "seniority_source", "salary_band")}
+ALL = {name: all_values(name) for name in ("source", "company", "seniority", "work_mode", "seniority_source", "role_domain", "salary_band")}
 
 def sqlstr(val):
     return "'" + val.replace("'", "''") + "'"

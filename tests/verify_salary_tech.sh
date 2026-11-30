@@ -623,7 +623,7 @@ for pid, p in panels.items():
 def all_values(col):
     rows = reader(f"SELECT DISTINCT {col} FROM v_job_listings_enriched ORDER BY 1;\n").splitlines()
     return [r for r in rows]
-ALL = {name: all_values(name) for name in ("source", "company", "seniority", "work_mode", "seniority_source")}
+ALL = {name: all_values(name) for name in ("source", "company", "seniority", "work_mode", "seniority_source", "role_domain")}
 ALL["salary_band"] = BANDS
 
 def sqlstr(val):

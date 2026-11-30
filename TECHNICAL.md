@@ -295,6 +295,7 @@ Workflows are versioned without credentials or secrets.
 ```mermaid
 erDiagram
     ingestion_sources ||--o{ job_listings : "feeds (source, source_board)"
+    ingestion_sources ||--o{ ingestion_source_daily_status : "daily coverage (Europe/Rome)"
     job_listings ||--o{ job_technologies : "mentions (max 1 per technology)"
     tech_dictionary ||--o{ job_technologies : "matched by regex"
     currency_rates ||..o{ job_listings : "normalizes salary to EUR"
@@ -310,11 +311,21 @@ erDiagram
         int consecutive_failures
         text last_error
     }
+    ingestion_source_daily_status {
+        date report_date PK
+        text source_key PK
+        int success_runs
+        int error_runs
+        text last_status
+        text last_error
+        timestamptz updated_at
+    }
     job_listings {
         text source PK
         text source_id PK
         text source_board
         text title
+        text department
         text company
         text description
         timestamptz first_seen
@@ -327,6 +338,7 @@ erDiagram
         smallint min_years_experience "derived"
         text work_mode "derived"
         text country_or_area "derived"
+        text role_domain "derived"
         int salary_min_eur_year "derived"
         int salary_max_eur_year "derived"
         text salary_source "derived"
@@ -384,7 +396,7 @@ All requests use `User-Agent: TAP-JobMarketAnalytics-Demo/1.0 (Academic/Non-Comm
 |---|---|
 | **HTTP 304 / conditional requests** | `ETag` and `Last-Modified` stored per source; a 304 causes no parsing and no writes (`http_304_hits` counter). |
 | **JSONB batch upsert** | `upsert_job_listings_batch()` takes the whole batch in one statement (`jsonb_to_recordset` + `INSERT ... ON CONFLICT`), deduplicates keys, preserves `first_seen`, drops out-of-order updates (`source_updated_at`) and skips unchanged rows with an `IS DISTINCT FROM` guard (zero MVCC churn). |
-| **Compute-on-Write** | The `BEFORE INSERT OR UPDATE` trigger computes `work_mode`, `country_or_area`, seniority (`seniority`, `seniority_source`, `min_years_experience`), normalized salary (`salary_*`), candidate skill terms (`skill_terms`) and the search `tsvector` **only when inputs change** (title, company, location, description, native fields, raw amounts). Technologies are materialized in `job_technologies` by an `AFTER` trigger on title/description. Dashboard queries read precomputed values. |
+| **Compute-on-Write** | The `BEFORE INSERT OR UPDATE` trigger computes `work_mode`, `country_or_area`, `role_domain`, seniority (`seniority`, `seniority_source`, `min_years_experience`), normalized salary (`salary_*`), candidate skill terms (`skill_terms`) and the search `tsvector` **only when inputs change** (title, department, company, location, description, native fields, raw amounts). Technologies are materialized in `job_technologies` by an `AFTER` trigger on title/description. Dashboard queries read precomputed values. |
 | **Indexed full-text search** | `search_tsv` (title weight A, company B, cleaned description C) with GIN index `idx_job_listings_search_tsv`. |
 | **Churn-free recalibration** | `refresh_job_listings_derived()` re-applies classification, salary, company and discovery rules to stored rows and writes only those whose derived values change (run automatically by `02-schema.sql`). |
 | **n8n execution pruning** | `EXECUTIONS_DATA_PRUNE=true`, max 24 h / 100 executions, successful executions not saved (`EXECUTIONS_DATA_SAVE_ON_SUCCESS=none`), errors saved in full. |
@@ -395,15 +407,16 @@ All requests use `User-Agent: TAP-JobMarketAnalytics-Demo/1.0 (Academic/Non-Comm
 
 ```mermaid
 flowchart LR
-    IN["raw row<br/>title · company · location<br/>description · native fields"] --> CL["clean_job_text()<br/>HTML entities, tags, spaces"]
+    IN["raw row<br/>title · department · company · location<br/>description · native fields"] --> CL["clean_job_text()<br/>HTML entities, tags, spaces"]
     CL --> SEN["classify_job_seniority()"]
+    IN --> RD["classify_job_role_domain()<br/>IT vs Non-IT (title + dept)"]
     CL --> WM["derive_job_work_mode()<br/>derive_job_country_or_area()"]
     CL --> SAL["derive_job_salary()"]
     CL --> SK["extract_skill_terms()"]
     IN --> CO["normalize_company_name()"]
     CL --> TS["search_tsv<br/>A title · B company · C text"]
     CL --> TECH["tech_dictionary regexes<br/>(AFTER trigger)"]
-    SEN & WM & SAL & SK & CO & TS --> ROW[("job_listings<br/>derived columns")]
+    SEN & RD & WM & SAL & SK & CO & TS --> ROW[("job_listings<br/>derived columns")]
     TECH --> JT[("job_technologies")]
 ```
 
@@ -434,6 +447,20 @@ flowchart TD
 2. **`title_rule`**: multilingual title rules. Strong entry-level markers (`Intern`, `Internship`, `Working Student`, `Werkstudent`, `Praktikum`/`Pflichtpraktikum`/`Praktikant`, `Apprentice`, `Ausbildung`, `Azubi`, `Stagiaire`, `Stage`, `Stagista`, `Tirocinio`, `Alternance`, `Trainee`) win over role words such as *Manager* (e.g. *Werkstudent:in Booking Manager:in*); weak markers (`Junior`, `Graduate`, `New Grad`, `Entry-level`, `Early Career`, `Student`) are cancelled by `Lead` too. False friends are neutralized first: `Associate Director` (stays Director), `Associate Counsel`, `Executive Assistant`, `Mid-Market`, `Postgraduate`, `Early-Stage`, `Stage Manager` and entry-level programme staff (`Internship Program Manager`, `Early Career Recruiter`, `Student Success Manager`). Then `Manager / Director / Exec`, `Staff / Principal / Lead`, `Senior`, `Mid / Intermediate` (`Intermediate`, `Mid-level`, `Medior`).
 3. **`years_regex`**: minimum years of experience in the description (`extract_min_years_experience`): `0–1` → `Junior / Entry`, `2–4` → `Mid / Intermediate`, `5+` → `Senior`. Recognizes English, German, French, Swedish and Italian phrasing (`5+ years of experience`, `Experience: 3+ years`, `10 years’ … experience`, `2 Jahre Berufserfahrung`, `1 à 2 ans d'expérience`, `3 års erfarenhet`). Ignores company history (`founded over 25 years ago`, `we have 20 years of experience`), minimum age (`18+ years old`, `18 years or older`) and contract lengths (`2-year contract`, `3 year fixed-term`). When a listing states several requirements (*5+ years overall, 1+ year with Kubernetes*), the **highest** minimum wins.
 4. **`unclassified`** → `Not specified`.
+
+### Role domain (`classify_job_role_domain`)
+
+`job_listings.role_domain` (`IT` or `Non-IT`, checked by `chk_job_listings_role_domain`) separates technical IT roles from non-IT roles cleanly:
+
+1. **Title + structured department only**: `classify_job_role_domain(title, department)` inspects `title` (and falls back to an IT/Engineering/Data/Security `department` only for generic titles such as `Graduate Engineer` or `Summer Intern`). It **never** inspects `description` technology mentions, so a non-IT listing mentioning Python, SQL, or Salesforce stays `Non-IT`.
+2. **Non-IT vetoes first**: multilingual vetoes catch commercial/sales/GTM (`Sales`, `Business Developer`, `Account Executive/Manager`, `SDR`/`BDR`, `Customer Success/Support/Insights`, `Vertrieb`), marketing/content/communications (`Marketing`, `Content Creator`, `Social Media`, `Communications`, `SEO`/`SEM`), HR/people/talent/admin (`Recruiter`, `Talent Acquisition/Operations`, `People & Culture`, `Assistant RH`, `Founder's Associate`, `Office Coordination`), legal/regulatory/financial-ops (`Legal`, `Counsel`, `Regulatory`, `Accounts Payable`, `Financial Risk/Crime`, `Royalty Operations`, `Credit Operations`, `Fund/Asset Management`, non-security `Compliance`), and physical/clinical/energy/AI-trainer roles (`Fitting & Quality`, `Energy Efficiency`, `Clinical Research`, `Language Specialist`, `AI Trainer`). Bare `finance` is intentionally **not** vetoed so roles such as `Junior Data & AI Engineer (Finance)` stay `IT`.
+3. **Positive IT role families**: software/systems/platform/web/mobile/embedded/robotics engineering (multilingual EN/DE/FR/SV/NL/IT), data/BI/analytics/AI-ML roles (`Data Engineer`, `Data Scientist`, `Data Analyst`, `BI`, `AI/ML`), and infrastructure/cloud/DevOps/SRE/security/QA/test/IT support/sysadmin roles.
+
+### Daily Junior IT cohort & source coverage
+
+- **`ingestion_source_daily_status`**: records per-source daily `success_runs`, `error_runs`, `last_status`, and `last_error` keyed by `(report_date, source_key)` in `Europe/Rome`. Updated automatically by `record_ingestion_source_daily_status()` inside `record_ingestion_source_success()`, `record_ingestion_source_304()`, `advance_jobstream_checkpoint()`, and `record_ingestion_source_error()`.
+- **`get_daily_source_coverage(p_report_date)`**: checks all enabled rows in `ingestion_sources` against `ingestion_source_daily_status` (`success_runs > 0` and `last_status <> 'error'`), with a historical fallback (`last_success_at` or `first_seen` listings during that `Europe/Rome` day without a same-day error) when no daily-status row exists. Returns `'complete'` iff every enabled source is covered, else `'incomplete'` with `incomplete_sources[]`.
+- **`get_daily_junior_it_tech_counts(p_report_date)` & `get_daily_junior_it_cohort_summary(p_report_date)`**: scope listings to `seniority = 'Junior / Entry'`, `role_domain = 'IT'`, and the half-open `Europe/Rome` calendar day `[p_report_date 00:00, p_report_date+1 00:00)` on `first_seen` (active and removed rows alike, matching Grafana `Status = All`). Cohort totals count distinct `(source, source_id)` postings and retain eligible zero-tech junior IT listings in the denominator; each technology is counted at most once per listing (`is_majority` requires strictly `mention_count * 2 > cohort_size`; ties share `DENSE_RANK()`). Empty days return `cohort_size = 0` and `technologies = []`.
 
 ### Work mode and geography
 
@@ -499,7 +526,9 @@ The **Job Market Analytics** dashboard (`uid: job-market-analytics`) is provisio
 **Filters**:
 
 - **`Search`**: free text on title, company and description (`search_tsv @@ websearch_to_tsquery('simple', …)` on the GIN index; supports `"exact phrase"`, `OR`, `-exclude`; an empty or term-less input, e.g. only spaces or punctuation, does not filter).
-- **`Source`**, **`Company`**, **`Seniority`**, **`Seniority Source`** (`api_native` / `title_rule` / `years_regex` / `unclassified`), **`Work Mode`** (`Remote` / `Hybrid` / `Onsite` / `Not specified`), **`Salary Band`** (`Not disclosed`, `< 30k`, `30k-50k`, `50k-80k`, `80k-120k`, `120k+` on the EUR/year midpoint), **`Status`** (active / all / removed only) and the time range.
+- **`Source`**, **`Company`**, **`Seniority`**, **`Seniority Source`** (`api_native` / `title_rule` / `years_regex` / `unclassified`), **`Work Mode`** (`Remote` / `Hybrid` / `Onsite` / `Not specified`), **`Role Domain`** (`IT` / `Non-IT`), **`Salary Band`** (`Not disclosed`, `< 30k`, `30k-50k`, `50k-80k`, `80k-120k`, `120k+` on the EUR/year midpoint), **`Status`** (active / all / removed only) and the time range.
+
+Matching daily digest parity in Grafana: selecting **`Seniority = Junior / Entry`**, **`Role Domain = IT`**, **`Status = All (active + removed)`**, and a single `Europe/Rome` calendar day produces the exact cohort size (Panel 1 / Panel 3) and top-20 technology mention counts (Panel 12 / Panel 13) returned by `get_daily_junior_it_cohort_summary()` and `get_daily_junior_it_tech_counts()`. The browsable listings table (Panel 14) also exposes the `Role Domain` column.
 
 **Layout**:
 
@@ -655,6 +684,7 @@ bash tests/verify_public_feeds.sh     # public feeds, 304, expiry sweep, HEAD ch
 bash tests/verify_corporate_ats.sh    # registry-driven ATS snapshots and reconciliation
 bash tests/verify_calibration.sh      # seniority cascade, geography, technologies, dashboard filters
 bash tests/verify_salary_tech.sh      # salaries, company names, extended dictionary and discovery, salary dashboard
+bash tests/verify_junior_it_cohort.sh # role_domain IT/Non-IT classification, daily coverage, Europe/Rome counts, Grafana parity
 ```
 
 | Suite | What it proves |
@@ -665,6 +695,7 @@ bash tests/verify_salary_tech.sh      # salaries, company names, extended dictio
 | `verify_corporate_ats.sh` | ATS snapshot normalization, idempotent upsert, board-scoped soft removal; live runs answering 304 on every board. |
 | `verify_calibration.sh` | Seniority cascade on multilingual cases, false friends, `0–1`/`2–4`/`5+` years, minimum age, contract lengths and company history; work mode/geography split and technology boundaries; a **read-only audit of the real corpus** (Compute-on-Write values match the current classifier, **zero non-junior roles in `Junior / Entry`**, juniors from at least 3 sources, no work-mode tokens in geography, no duplicate technology matches); the dashboard with 9 filter combinations, including injection-shaped input, and GIN index usage. |
 | `verify_salary_tech.sh` | `derive_job_salary` on native fields, multi-currency text ranges, periods and false friends (with fixed test rates); ingestion through `upsert_job_listings_batch` and `ingest_ats_board_snapshot` (native Jobicy/Himalayas/Lever salaries, registry prefixes, malformed amounts, no rewrite of unchanged rows); a positive and a negative phrase for every new dictionary entry, the candidates view and candidate promotion; a read-only audit of the real corpus (EUR values consistent with `currency_rates`, plausible medians, no registry prefixes, fast candidates never already in the dictionary); the salary panels as `grafana_reader` across 6 `Salary Band` combinations. |
+| `verify_junior_it_cohort.sh` | `role_domain` (`IT` vs `Non-IT`) classification including department fallback and non-IT roles mentioning software products; `ingestion_source_daily_status` and `get_daily_source_coverage` (`complete` vs `incomplete` and historical fallback); `Europe/Rome` half-open day boundaries and DST transitions; repeated technology mentions deduplicated per listing and zero-tech junior IT rows kept in cohort denominator; empty-day zero counts; read-only live corpus audit; exact numerical parity between Grafana Panels 1, 3, 12, 13 (`grafana_reader`) and `get_daily_junior_it_cohort_summary` / `get_daily_junior_it_tech_counts`. |
 
 ---
 
