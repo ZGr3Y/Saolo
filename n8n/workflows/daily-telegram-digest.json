@@ -1,0 +1,483 @@
+{
+  "name": "Daily Junior IT Telegram Digest",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1,
+              "triggerAtHour": 0,
+              "triggerAtMinute": 15
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        0,
+        260
+      ],
+      "id": "d1000001-0001-4000-8000-000000000001",
+      "name": "Schedule Trigger (00:15 Europe/Rome)"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        80
+      ],
+      "id": "d1000001-0001-4000-8000-000000000002",
+      "name": "When clicking Execute workflow"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT p.*, to_char(p.report_date, 'YYYY-MM-DD') AS report_date_iso\nFROM prepare_daily_junior_it_digest(\n    COALESCE(NULLIF(BTRIM($1), '')::date, ((NOW() AT TIME ZONE 'Europe/Rome')::date - 1)),\n    $2::boolean,\n    NULLIF(BTRIM($3), ''),\n    NULLIF(BTRIM($4), '')\n) AS p;",
+        "options": {
+          "queryReplacement": "={{ [ String($env.DIGEST_REPORT_DATE ?? ''), Boolean(String($env.DIGEST_LLM_BASE_URL ?? '').trim() && String($env.DIGEST_LLM_MODEL ?? '').trim()), String($env.DIGEST_LLM_BASE_URL ?? ''), String($env.DIGEST_LLM_MODEL ?? '') ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        260,
+        170
+      ],
+      "id": "d1000001-0001-4000-8000-000000000003",
+      "name": "Prepare Daily Digest",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "d2000001-0001-4000-8000-000000000001",
+              "leftValue": "={{ Boolean($json.should_call_llm) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        500,
+        170
+      ],
+      "id": "d1000001-0001-4000-8000-000000000004",
+      "name": "If Should Call LLM"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ String($env.DIGEST_LLM_BASE_URL ?? '').trim().replace(/\\/+$/, '') + '/chat/completions' }}",
+        "sendHeaders": true,
+        "specifyHeaders": "json",
+        "jsonHeaders": "={{ JSON.stringify(Object.assign({ 'Content-Type': 'application/json' }, String($env.DIGEST_LLM_API_KEY ?? '').trim() ? { 'Authorization': 'Bearer ' + String($env.DIGEST_LLM_API_KEY ?? '').trim() } : {})) }}",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.llm_request_body) }}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "retryOnFail": false,
+      "onError": "continueRegularOutput",
+      "position": [
+        740,
+        40
+      ],
+      "id": "d1000001-0001-4000-8000-000000000005",
+      "name": "HTTP POST LLM Chat Completions"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM finalize_daily_junior_it_digest($1::date, NULLIF($2, ''), NULLIF($3, ''));",
+        "options": {
+          "queryReplacement": "={{ [ String($('Prepare Daily Digest').first().json.report_date_iso ?? $('Prepare Daily Digest').first().json.cohort_summary?.report_date ?? ''), (Number($json.statusCode) === 200 && typeof $json.body?.choices?.[0]?.message?.content === 'string') ? $json.body.choices[0].message.content : '', (Number($json.statusCode) === 200 && typeof $json.body?.choices?.[0]?.message?.content === 'string') ? '' : String($json.error?.message ?? (typeof $json.error === 'string' ? $json.error : null) ?? $json.message ?? (Number($json.statusCode) && Number($json.statusCode) !== 200 ? 'http_' + $json.statusCode : 'invalid_llm_response')) ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        980,
+        40
+      ],
+      "id": "d1000001-0001-4000-8000-000000000006",
+      "name": "Finalize Daily Digest",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "d2000001-0001-4000-8000-000000000002",
+              "leftValue": "={{ $json.delivery_status !== 'delivered' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1220,
+        170
+      ],
+      "id": "d1000001-0001-4000-8000-000000000007",
+      "name": "If Should Deliver"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "d2000001-0001-4000-8000-000000000003",
+              "leftValue": "={{ Boolean(String($env.TELEGRAM_CHAT_ID ?? '').trim()) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1460,
+        170
+      ],
+      "id": "d1000001-0001-4000-8000-000000000008",
+      "name": "If Telegram Configured"
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "={{ String($env.TELEGRAM_CHAT_ID ?? '').trim() }}",
+        "text": "={{ String($json.message_text ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') }}",
+        "replyMarkup": "none",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "disable_web_page_preview": true
+        }
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "retryOnFail": false,
+      "onError": "continueErrorOutput",
+      "position": [
+        1700,
+        60
+      ],
+      "id": "d1000001-0001-4000-8000-000000000009",
+      "name": "Send Telegram Digest",
+      "credentials": {
+        "telegramApi": {
+          "id": "TelegramBotCred1",
+          "name": "Telegram Digest Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "d2000001-0001-4000-8000-000000000004",
+              "leftValue": "={{ $json.ok === true || ($json.ok === undefined && !$json.error && ($json.message_id !== undefined || $json.result?.message_id !== undefined)) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1940,
+        -20
+      ],
+      "id": "d1000001-0001-4000-8000-000000000010",
+      "name": "If Telegram OK"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM mark_daily_digest_delivered($1::date, NULLIF(BTRIM($2), ''), NULLIF(BTRIM($3), ''));",
+        "options": {
+          "queryReplacement": "={{ [ String($('Prepare Daily Digest').first().json.report_date_iso ?? $('Prepare Daily Digest').first().json.cohort_summary?.report_date ?? ''), String($env.TELEGRAM_CHAT_ID ?? ''), String($json.result?.message_id ?? $json.message_id ?? '') ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        2180,
+        -100
+      ],
+      "id": "d1000001-0001-4000-8000-000000000011",
+      "name": "Record Delivery Success",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM mark_daily_digest_delivery_failed($1::date, $2);",
+        "options": {
+          "queryReplacement": "={{ [ String($('Prepare Daily Digest').first().json.report_date_iso ?? $('Prepare Daily Digest').first().json.cohort_summary?.report_date ?? ''), String($json.error?.message ?? $json.error?.description ?? (typeof $json.error === 'string' ? $json.error : null) ?? $json.description ?? $json.message ?? (!Boolean(String($env.TELEGRAM_CHAT_ID ?? '').trim()) ? 'TELEGRAM_CHAT_ID not configured' : 'Telegram delivery failed')) ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        2180,
+        260
+      ],
+      "id": "d1000001-0001-4000-8000-000000000012",
+      "name": "Record Delivery Error",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Schedule Trigger (00:15 Europe/Rome)": {
+      "main": [
+        [
+          {
+            "node": "Prepare Daily Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "When clicking Execute workflow": {
+      "main": [
+        [
+          {
+            "node": "Prepare Daily Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Daily Digest": {
+      "main": [
+        [
+          {
+            "node": "If Should Call LLM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Should Call LLM": {
+      "main": [
+        [
+          {
+            "node": "HTTP POST LLM Chat Completions",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "If Should Deliver",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP POST LLM Chat Completions": {
+      "main": [
+        [
+          {
+            "node": "Finalize Daily Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Finalize Daily Digest": {
+      "main": [
+        [
+          {
+            "node": "If Should Deliver",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Should Deliver": {
+      "main": [
+        [
+          {
+            "node": "If Telegram Configured",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "If Telegram Configured": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram Digest",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Delivery Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Telegram Digest": {
+      "main": [
+        [
+          {
+            "node": "If Telegram OK",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Delivery Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Telegram OK": {
+      "main": [
+        [
+          {
+            "node": "Record Delivery Success",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Delivery Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "timezone": "Europe/Rome",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": true,
+    "saveExecutionProgress": false
+  },
+  "id": "DailyTgDig00001",
+  "tags": []
+}

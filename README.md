@@ -6,9 +6,10 @@ This demonstrator collects listings from selected job boards, makes them compara
 
 ```mermaid
 flowchart LR
-    A["🌐 Public job boards<br/>and company career pages"] --> B["📥 n8n<br/>collects listings"]
+    A["🌐 Public job boards<br/>and company career pages"] --> B["📥 n8n<br/>collects listings & sends digests"]
     B --> C[("🗃️ PostgreSQL<br/>cleans, enriches and stores")]
     C --> D["📊 Grafana<br/>explores and filters"]
+    B --> E["📨 Telegram<br/>daily junior IT digest"]
 ```
 
 ## What can you explore?
@@ -18,6 +19,7 @@ flowchart LR
 | What roles are available? | Listings, companies and sources |
 | Which jobs are suitable for junior candidates? | Seniority and experience filters |
 | Which technologies are mentioned? | Technology rankings and search |
+| What changed for junior IT roles yesterday? | Daily Telegram digest (plus Grafana parity) |
 | Where and how can people work? | Geography and remote, hybrid or on-site work |
 | What do jobs pay? | Reported salaries, normalized for comparison |
 
@@ -32,14 +34,15 @@ flowchart TB
         B["JobStream"]
         C["Jobicy · Himalayas · Arbeitnow"]
     end
-    A & B & C --> N["n8n · scheduled ingestion"]
+    A & B & C --> N["n8n · scheduled ingestion & daily digest"]
     N --> P[("PostgreSQL · unified data and enrichment")]
     P --> G["Grafana · interactive dashboard"]
+    N --> T["Telegram · daily junior IT digest (00:15 Europe/Rome)"]
 ```
 
 | Component | Role |
 |---|---|
-| **n8n** | Retrieves listings from public APIs and feeds. |
+| **n8n** | Retrieves listings from public APIs and feeds, and sends the daily junior IT Telegram digest. |
 | **PostgreSQL** | Stores listings and derives fields such as seniority, technologies and salary. |
 | **Grafana** | Provides a filterable dashboard for exploring the data. |
 | **Docker Compose** | Runs the three services together. |
@@ -56,14 +59,14 @@ docker volume create grafana_data
 cp .env.example .env
 ```
 
-Set `POSTGRES_PASSWORD` and `GRAFANA_READER_PASSWORD` in `.env`, then start the services:
+Set `POSTGRES_PASSWORD` and `GRAFANA_READER_PASSWORD` in `.env` (and optionally `DIGEST_LLM_*` / `TELEGRAM_CHAT_ID` for the daily Telegram digest), then start the services:
 
 ```bash
 docker compose up -d
 docker compose ps
 ```
 
-Configure the PostgreSQL credential in n8n at [localhost:5678](http://localhost:5678), then import and publish the three active workflows in [`n8n/workflows/`](n8n/workflows/): `corporate-ats-snapshots.json`, `jobstream-incremental.json` and `public-job-feeds.json`. Configure the Grafana PostgreSQL datasource to explore the dashboard at [localhost:3000](http://localhost:3000). See the [technical reference](TECHNICAL.md#getting-started) for setup details and existing installations.
+Configure the PostgreSQL credential (and optionally the `Telegram Digest Bot` credential — never put the bot token in `.env` or Git) in n8n at [localhost:5678](http://localhost:5678), then import and publish the four active workflows in [`n8n/workflows/`](n8n/workflows/): `corporate-ats-snapshots.json`, `jobstream-incremental.json`, `public-job-feeds.json` and `daily-telegram-digest.json`. Configure the Grafana PostgreSQL datasource to explore the dashboard at [localhost:3000](http://localhost:3000). See the [technical reference](TECHNICAL.md#getting-started) for setup details and existing installations.
 
 ## Reading the results
 
