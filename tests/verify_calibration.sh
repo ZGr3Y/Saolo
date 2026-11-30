@@ -94,8 +94,10 @@ INSERT INTO seniority_cases VALUES
     ('minimum age',                'Driver', 'Applicants must be 18+ years old. You must be 18 years or older with some experience.', NULL, NULL, 'Not specified', 'unclassified', NULL),
     ('contract duration',          'Consultant', 'This is a 2-year contract. 3 year fixed-term role with experience in SAP preferred.', NULL, NULL, 'Not specified', 'unclassified', NULL),
     ('age + real years',           'Driver', 'Must be 18 years of age. 3+ years of driving experience.', NULL, NULL, 'Mid / Intermediate', 'years_regex', 3),
-    -- title tier beats years tier
-    ('title before years',         'Senior Analyst', '1 year of experience.', NULL, NULL, 'Senior', 'title_rule', 1);
+    -- title tier beats years tier (while >= 3 years always vetoes Junior / Entry)
+    ('title before years',         'Senior Analyst', '1 year of experience.', NULL, NULL, 'Senior', 'title_rule', 1),
+    ('native entry vs 3+ years',   'Licensed Mental Health Counselor (LPCC)', 'Requirements: 3+ years of mental health counseling experience.', 'Entry-Level, Junior', NULL, 'Mid / Intermediate', 'years_regex', 3),
+    ('junior title vs 3+ years',   'Junior Quantity Surveyor/Project Control', 'Minimum of 3 years of relevant experience.', 'Entry-level', NULL, 'Mid / Intermediate', 'years_regex', 3);
 
 DO $$
 DECLARE

@@ -590,11 +590,12 @@ DECLARE
     v_native_junior_vetoed BOOLEAN;
 BEGIN
     v_years := extract_min_years_experience(p_clean_desc);
-    -- A native "entry" signal is only trusted when the title does not say otherwise: explicit
-    -- senior words, or a manager role without an entry-level noun ("Project Manager" tagged
-    -- Entry-level), fall through to the title rules.
+    -- A native "entry" signal is only trusted when the title and stated years do not say
+    -- otherwise: explicit senior words, a manager role without an entry-level noun ("Project
+    -- Manager" tagged Entry-level), or >= 3 required years fall through.
     v_native_junior_vetoed := v_title ~ c_senior_override
-        OR (v_title ~ c_manager AND v_title !~ c_entry_strong);
+        OR (v_title ~ c_manager AND v_title !~ c_entry_strong)
+        OR COALESCE(v_years, 0) >= 3;
     min_years_experience := v_years;
 
     -- Tier 1: api_native structured metadata. Generic placeholders ('any') are ignored, and
@@ -649,6 +650,7 @@ BEGIN
         ' ', 'g');
 
     IF v_clean !~ c_senior_override
+       AND COALESCE(v_years, 0) < 3
        AND (v_clean ~ c_entry_strong OR (v_clean ~ c_entry_weak AND v_clean !~ '\mlead\M')) THEN
         seniority := 'Junior / Entry';
         seniority_source := 'title_rule';
