@@ -283,6 +283,8 @@ Shared Docker network: `jobs-net` (`external: true` in `compose.yaml`).
 ├── grafana/
 │   ├── dashboards/job-market-analytics.json        # provisioned dashboard (uid job-market-analytics)
 │   └── provisioning/                               # dashboard provider + datasource template
+├── scripts/
+│   └── generate_daily_digest.py                    # single-call LLM / fallback digest CLI
 └── tests/verify_*.sh                 # end-to-end verification suites (see Verification)
 ```
 
@@ -362,6 +364,24 @@ erDiagram
         text currency PK
         numeric eur_per_unit
         date as_of
+    }
+    daily_junior_it_digests {
+        date report_date PK
+        text timezone
+        int cohort_size
+        int listings_with_tech
+        text coverage_status
+        text_array incomplete_sources
+        jsonb cohort_summary
+        text message_text
+        text generation_mode
+        text fallback_reason
+        text llm_endpoint
+        text llm_model
+        int llm_call_count
+        text delivery_status
+        timestamptz delivered_at
+        int delivery_attempts
     }
 ```
 
@@ -461,6 +481,29 @@ flowchart TD
 - **`ingestion_source_daily_status`**: records per-source daily `success_runs`, `error_runs`, `last_status`, and `last_error` keyed by `(report_date, source_key)` in `Europe/Rome`. Updated automatically by `record_ingestion_source_daily_status()` inside `record_ingestion_source_success()`, `record_ingestion_source_304()`, `advance_jobstream_checkpoint()`, and `record_ingestion_source_error()`.
 - **`get_daily_source_coverage(p_report_date)`**: checks all enabled rows in `ingestion_sources` against `ingestion_source_daily_status` (`success_runs > 0` and `last_status <> 'error'`), with a historical fallback (`last_success_at` or `first_seen` listings during that `Europe/Rome` day without a same-day error) when no daily-status row exists. Returns `'complete'` iff every enabled source is covered, else `'incomplete'` with `incomplete_sources[]`.
 - **`get_daily_junior_it_tech_counts(p_report_date)` & `get_daily_junior_it_cohort_summary(p_report_date)`**: scope listings to `seniority = 'Junior / Entry'`, `role_domain = 'IT'`, and the half-open `Europe/Rome` calendar day `[p_report_date 00:00, p_report_date+1 00:00)` on `first_seen` (active and removed rows alike, matching Grafana `Status = All`). Cohort totals count distinct `(source, source_id)` postings and retain eligible zero-tech junior IT listings in the denominator; each technology is counted at most once per listing (`is_majority` requires strictly `mention_count * 2 > cohort_size`; ties share `DENSE_RANK()`). Empty days return `cohort_size = 0` and `technologies = []`.
+
+### Daily digest store, verifier & LLM fallback
+
+- **Persisted report store (`daily_junior_it_digests` & `v_daily_junior_it_digests`)**: keyed by `report_date` (`Europe/Rome`), storing only the aggregated `cohort_summary` JSONB (top-5 `ranked_technologies` counts, cohort totals, and source coverage — never individual listings, titles, companies, URLs, descriptions, or CV data), `message_text`, `generation_mode` (`'llm'` | `'template_fallback'`), `fallback_reason`, `llm_endpoint`, `llm_model`, `llm_call_count` (`0..1`), and Telegram delivery state (`delivery_status`, `delivered_at` enforced via `chk_daily_digest_delivery_consistency`, `delivery_attempts`, `telegram_chat_id`, `telegram_message_id`, `last_delivery_error`). `v_daily_junior_it_digests` uses `security_invoker = true`, and `grafana_reader` holds read-only `SELECT` privileges on both the table and view.
+- **Deterministic English renderer (`render_daily_junior_it_digest_template`)**: renders a concise plain-text English message for every case — empty cohorts (`0 junior IT listings`), cohorts with zero recognized technologies, small samples keeping exact `N/M` fractions (never percentages), `"majority"` claims strictly restricted to `mention_count * 2 > cohort_size` with `cohort_size >= 2`, frequency-only wording without mandatory-skill claims, and an explicit incomplete-coverage note listing `sources_covered/sources_enabled` and `incomplete_sources` whenever `coverage_status = 'incomplete'`.
+- **Fact-drift & policy verifier (`verify_daily_junior_it_digest_text`)**: validates plain-text format (`20..1200` chars, no markdown code fences, no URLs), exact `report_date` (`YYYY-MM-DD`) and `junior IT` cohort size, exact top-5 `N/M` (or `N of M` / `N out of M`) pairings, all non-coverage fractions, absence of unlisted `tech_dictionary` entries (respecting `case_sensitive`, parent/substring masking of longer top-5 names such as `SQL` inside `PostgreSQL`, and `incomplete_sources`), strict sentence-level `"majority"` attribution, absence of mandatory-skill claims, and strict `coverage_status` consistency.
+- **Atomic single-call claim & finalization APIs**: `prepare_daily_junior_it_digest()` claims `report_date` via `INSERT ... ON CONFLICT (report_date) DO NOTHING`, skips LLM calls on repeat runs (`already_persisted = TRUE`), unconfigured endpoints, or empty cohorts, and returns an OpenAI-compatible `llm_request_body` containing strictly the aggregated `cohort_summary` JSON. `finalize_daily_junior_it_digest()` accepts validated LLM prose (`generation_mode = 'llm'`) or reverts cleanly to `render_daily_junior_it_digest_template()` (`fact_drift: ...` or `llm_error: ...`), protecting already-finalized `'llm'` rows from overwrites. `mark_daily_digest_delivered()` and `mark_daily_digest_delivery_failed()` manage delivery state transitions.
+- **CLI generator (`scripts/generate_daily_digest.py`)**: standard-library Python 3 CLI (`--date`, `--db-container`, `--json`) executing at most **1** HTTP `POST {DIGEST_LLM_BASE_URL}/chat/completions` request with zero retries, omitting `Authorization` when `DIGEST_LLM_API_KEY` is empty (supporting keyless local Ollama / llama.cpp servers) and sending `Authorization: Bearer ...` when set:
+
+```bash
+# Hosted OpenAI-compatible endpoint
+DIGEST_LLM_BASE_URL="https://api.openai.com/v1" \
+DIGEST_LLM_MODEL="gpt-4o-mini" \
+DIGEST_LLM_API_KEY="sk-..." \
+DIGEST_LLM_TIMEOUT_SECONDS="30" \
+python3 scripts/generate_daily_digest.py --date 2026-11-29 --json
+
+# Keyless local Ollama / llama.cpp OpenAI-compatible server
+DIGEST_LLM_BASE_URL="http://127.0.0.1:11434/v1" \
+DIGEST_LLM_MODEL="qwen2.5:7b" \
+DIGEST_LLM_API_KEY="" \
+python3 scripts/generate_daily_digest.py --date 2026-11-29
+```
 
 ### Work mode and geography
 
@@ -685,6 +728,7 @@ bash tests/verify_corporate_ats.sh    # registry-driven ATS snapshots and reconc
 bash tests/verify_calibration.sh      # seniority cascade, geography, technologies, dashboard filters
 bash tests/verify_salary_tech.sh      # salaries, company names, extended dictionary and discovery, salary dashboard
 bash tests/verify_junior_it_cohort.sh # role_domain IT/Non-IT classification, daily coverage, Europe/Rome counts, Grafana parity
+bash tests/verify_daily_digest.sh    # daily digest store, template/verifier, single-call LLM, privacy & fallback
 ```
 
 | Suite | What it proves |
@@ -696,6 +740,7 @@ bash tests/verify_junior_it_cohort.sh # role_domain IT/Non-IT classification, da
 | `verify_calibration.sh` | Seniority cascade on multilingual cases, false friends, `0–1`/`2–4`/`5+` years, minimum age, contract lengths and company history; work mode/geography split and technology boundaries; a **read-only audit of the real corpus** (Compute-on-Write values match the current classifier, **zero non-junior roles in `Junior / Entry`**, juniors from at least 3 sources, no work-mode tokens in geography, no duplicate technology matches); the dashboard with 9 filter combinations, including injection-shaped input, and GIN index usage. |
 | `verify_salary_tech.sh` | `derive_job_salary` on native fields, multi-currency text ranges, periods and false friends (with fixed test rates); ingestion through `upsert_job_listings_batch` and `ingest_ats_board_snapshot` (native Jobicy/Himalayas/Lever salaries, registry prefixes, malformed amounts, no rewrite of unchanged rows); a positive and a negative phrase for every new dictionary entry, the candidates view and candidate promotion; a read-only audit of the real corpus (EUR values consistent with `currency_rates`, plausible medians, no registry prefixes, fast candidates never already in the dictionary); the salary panels as `grafana_reader` across 6 `Salary Band` combinations. |
 | `verify_junior_it_cohort.sh` | `role_domain` (`IT` vs `Non-IT`) classification including department fallback and non-IT roles mentioning software products; `ingestion_source_daily_status` and `get_daily_source_coverage` (`complete` vs `incomplete` and historical fallback); `Europe/Rome` half-open day boundaries and DST transitions; repeated technology mentions deduplicated per listing and zero-tech junior IT rows kept in cohort denominator; empty-day zero counts; read-only live corpus audit; exact numerical parity between Grafana Panels 1, 3, 12, 13 (`grafana_reader`) and `get_daily_junior_it_cohort_summary` / `get_daily_junior_it_tech_counts`. |
+| `verify_daily_digest.sh` | `daily_junior_it_digests` constraints and `v_daily_junior_it_digests` (`security_invoker`, `grafana_reader` `SELECT` only); `SECURITY INVOKER` + locked `search_path` on all digest functions; deterministic template rendering and `verify_daily_junior_it_digest_text` guards (parent-substring masking, lowercase prose, majority boundaries, mandatory-skill rejection, coverage warning); end-to-end `scripts/generate_daily_digest.py` runs against an ephemeral local mock OpenAI HTTP server verifying aggregated-metrics-only payload privacy, single-call idempotency, keyless vs Bearer auth, small samples, empty days, incomplete coverage, all 5 unavailability modes, all 5 fact-drift modes, delivery transitions, and zero leaked fixtures. |
 
 ---
 
