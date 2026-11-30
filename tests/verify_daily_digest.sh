@@ -506,7 +506,7 @@ CROSS JOIN ingestion_sources s
 WHERE s.enabled IS TRUE
   AND s.source_key <> 'lever:spotify';
 
--- 2024-08-10: Normal 12-listing Junior IT cohort (SQL 5/12, Python 4/12, Docker 3/12, Kubernetes 2/12, Git 2/12, Redis 1/12, 2 zero-tech)
+-- 2024-08-10: Normal 12-listing Junior IT cohort (SQL 5/12, Python 4/12, Docker 3/12, Git 2/12, Kubernetes 2/12, Redis 1/12; 5 with tech, 7 zero-tech)
 -- Includes privacy canary strings in title, company, url, description, and cv.md references that MUST NEVER reach the LLM.
 INSERT INTO job_listings (source, source_id, title, company, location, description, url, first_seen, removed)
 VALUES
@@ -523,10 +523,8 @@ VALUES
     ('tdd_12', 'n11', 'Junior QA Automation Engineer',                 'SECRET_CANARY_COMPANY_11','Remote', 'Testing fundamentals.',                                             'https://secret-canary.invalid/11', TIMESTAMPTZ '2024-08-10 19:00:00+02', FALSE),
     ('tdd_12', 'n12', 'Junior Systems Engineer',                       'SECRET_CANARY_COMPANY_12','Remote', 'Systems basics.',                                                   'https://secret-canary.invalid/12', TIMESTAMPTZ '2024-08-10 20:00:00+02', FALSE),
     -- Excluded Non-IT junior and Senior IT on 2024-08-10
-    ('tdd_12', 'excl-sales',  'Junior Sales Development Representative', 'SalesCo', 'Remote', 'Rust and Salesforce.', TIMESTAMPTZ '2024-08-10 12:00:00+02', FALSE),
-    ('tdd_12', 'excl-senior', 'Senior Rust Engineer',                  'RustCo',  'Remote', 'Rust systems.',        TIMESTAMPTZ '2024-08-10 12:00:00+02', FALSE);
-
--- Adjust 2024-08-10 zero-tech count: n6..n10 had no tech (Wait: we want 10 with tech and 2 without tech? Above n1..n5 have tech -> 5 with tech, 7 without tech. Either is valid; let's verify exact counts via DB or make n6..n10 have non-top-5? No! Wait: if n6..n10 have Rust/etc. then top-5 shifts! Instead keep 5 with tech? Wait: in scenario 2 we only need 5/12, 4/12, 3/12, 2/12, 2/12! Wait: SQL=5, Python=4, Docker=3, Kubernetes=2, Git=2, Redis=1 means 5 listings had tech and 7 had zero tech, OR we can keep n6..n10 without extra tech and assert listings_with_tech=5, listings_without_tech=7! Even cleaner.)
+    ('tdd_12', 'excl-sales',  'Junior Sales Development Representative', 'SalesCo', 'Remote', 'Rust and Salesforce.', 'https://secret-canary.invalid/excl-sales',  TIMESTAMPTZ '2024-08-10 12:00:00+02', FALSE),
+    ('tdd_12', 'excl-senior', 'Senior Rust Engineer',                  'RustCo',  'Remote', 'Rust systems.',        'https://secret-canary.invalid/excl-senior', TIMESTAMPTZ '2024-08-10 12:00:00+02', FALSE);
 
 -- 2024-08-11: Empty cohort (0 rows)
 
