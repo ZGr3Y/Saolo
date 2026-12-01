@@ -133,7 +133,9 @@ def generate_digest(
     api_key: str,
     timeout_seconds: float,
 ) -> dict:
-    llm_configured = bool(base_url)
+    base_url = base_url.strip().rstrip("/")
+    model = model.strip()
+    llm_configured = bool(base_url and model)
     date_sql = f"DATE '{report_date}'" if report_date else "NULL::DATE"
     endpoint_sql = sql_text_expr(base_url if llm_configured else None)
     model_sql = sql_text_expr(model if llm_configured else None)
@@ -194,7 +196,7 @@ def generate_digest(
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     base_url = os.environ.get("DIGEST_LLM_BASE_URL", "").strip().rstrip("/")
-    model = os.environ.get("DIGEST_LLM_MODEL", "").strip() or "gpt-4o-mini"
+    model = os.environ.get("DIGEST_LLM_MODEL", "").strip()
     api_key = os.environ.get("DIGEST_LLM_API_KEY", "").strip()
     timeout_raw = os.environ.get("DIGEST_LLM_TIMEOUT_SECONDS", "30").strip() or "30"
     try:
