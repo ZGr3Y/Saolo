@@ -735,6 +735,8 @@ AS $$
 DECLARE
     v_title TEXT;
     v_dept TEXT;
+    v_norm TEXT[];
+    v_idx INTEGER;
     c_role_nouns CONSTANT TEXT := '\m(engineers?|developers?|programmers?|architects?|analysts?|scientists?|administrators?|admins?|technicians?|specialists?|interns?|internships?|trainees?|apprentices?)\M';
     c_veto_title CONSTANT TEXT :=
         '\m('
@@ -783,14 +785,15 @@ DECLARE
         || '|sysadmin|system\s+administrator|systems\s+administrator|helpdesk|help\s+desk|service\s+desk|pentester|penetration\s+tester|soc\s+analyst|it\s+apprentice|it\s+admin\w*|it\s+specialist|it\s+consultant|it\s+technician|it\s+engineer|it\s+analyst|it\s+architect|informationssicherheits\w*|it[- ]sicherheits\w*|cyber\s*security'
         || ')\M';
 BEGIN
-    v_title := LOWER(BTRIM(regexp_replace(
-        replace(replace(replace(replace(replace(COALESCE(p_title, ''), chr(160), ' '), chr(8217), ''''), chr(8216), ''''), '&amp;', '&'), '&#38;', '&'),
-        '\s+', ' ', 'g'
-    )));
-    v_dept := LOWER(BTRIM(regexp_replace(
-        replace(replace(replace(replace(replace(COALESCE(p_department, ''), chr(160), ' '), chr(8217), ''''), chr(8216), ''''), '&amp;', '&'), '&#38;', '&'),
-        '\s+', ' ', 'g'
-    )));
+    v_norm := ARRAY[p_title, p_department];
+    FOR v_idx IN 1 .. 2 LOOP
+        v_norm[v_idx] := LOWER(BTRIM(regexp_replace(
+            replace(replace(replace(replace(replace(COALESCE(v_norm[v_idx], ''), chr(160), ' '), chr(8217), ''''), chr(8216), ''''), '&amp;', '&'), '&#38;', '&'),
+            '\s+', ' ', 'g'
+        )));
+    END LOOP;
+    v_title := v_norm[1];
+    v_dept := v_norm[2];
 
     IF v_title = '' AND v_dept = '' THEN
         RETURN 'Non-IT';
@@ -2770,7 +2773,7 @@ AS $$
         vt.category,
         COUNT(DISTINCT (vt.source, vt.source_id))::INTEGER AS mention_count,
         ct.cohort_size,
-        (COUNT(DISTINCT (vt.source, vt.source_id)) * 2 > ct.cohort_size) AS is_majority,
+        (ct.cohort_size >= 2 AND COUNT(DISTINCT (vt.source, vt.source_id)) * 2 > ct.cohort_size) AS is_majority,
         DENSE_RANK() OVER (ORDER BY COUNT(DISTINCT (vt.source, vt.source_id)) DESC)::INTEGER AS tech_rank
     FROM params p
     CROSS JOIN cohort_tot ct
@@ -3100,31 +3103,32 @@ DECLARE
     v_top_counts INTEGER[] := ARRAY[]::INTEGER[];
     v_top_maj BOOLEAN[] := ARRAY[]::BOOLEAN[];
     v_top_cs BOOLEAN[] := ARRAY[]::BOOLEAN[];
+    v_top_patterns TEXT[] := ARRAY[]::TEXT[];
+    v_top_flags TEXT[] := ARRAY[]::TEXT[];
     v_top_count INTEGER := 0;
     v_text_no_dates TEXT;
     v_masked_no_dates TEXT;
     v_frac_scan TEXT;
     v_tech_base TEXT;
-    v_scan TEXT;
     v_probe TEXT;
     v_sent_clean TEXT;
-    v_pat TEXT;
+    v_pattern TEXT;
     v_flags TEXT;
-    v_lb TEXT;
-    v_rb TEXT;
-    v_ph TEXT;
+    v_left_bound TEXT;
+    v_right_bound TEXT;
+    v_placeholder TEXT;
     v_idx INTEGER;
-    v_j INTEGER;
+    v_pos INTEGER;
     v_exact_matches INTEGER;
     v_num INTEGER;
     v_den INTEGER;
     v_sep TEXT;
     v_has_maj_tech BOOLEAN;
     v_has_non_maj_tech BOOLEAN;
-    v_rec RECORD;
-    v_m RECORD;
-    v_sent RECORD;
-    v_td RECORD;
+    v_top_row RECORD;
+    v_match RECORD;
+    v_sentence_row RECORD;
+    v_dict_row RECORD;
 BEGIN
     IF v_text = '' THEN
         RETURN QUERY SELECT FALSE, 'empty_message'::TEXT; RETURN;
@@ -3210,7 +3214,7 @@ BEGIN
     WHERE BTRIM(s.src_val) <> '';
 
     IF jsonb_typeof(v_techs) = 'array' THEN
-        FOR v_rec IN
+        FOR v_top_row IN
             SELECT
                 BTRIM(t.elem->>'tech_name') AS tech_name,
                 COALESCE((t.elem->>'mention_count')::INTEGER, 0) AS mention_count,
@@ -3220,26 +3224,33 @@ BEGIN
               AND NULLIF(BTRIM(t.elem->>'tech_name'), '') IS NOT NULL
             ORDER BY t.ord
         LOOP
-            v_top_names := v_top_names || v_rec.tech_name;
-            v_top_counts := v_top_counts || v_rec.mention_count;
-            v_top_maj := v_top_maj || (v_cohort_size >= 2 AND v_rec.mention_count * 2 > v_cohort_size);
-            v_top_cs := v_top_cs || v_rec.case_sensitive;
+            v_top_names := v_top_names || v_top_row.tech_name;
+            v_top_counts := v_top_counts || v_top_row.mention_count;
+            v_top_maj := v_top_maj || (v_cohort_size >= 2 AND v_top_row.mention_count * 2 > v_cohort_size);
+            v_top_cs := v_top_cs || v_top_row.case_sensitive;
         END LOOP;
     END IF;
     v_top_count := COALESCE(array_length(v_top_names, 1), 0);
 
     v_masked_no_dates := v_text_no_dates;
     IF v_top_count > 0 THEN
-        FOR v_rec IN
-            SELECT idx, v_top_names[idx] AS tname, v_top_cs[idx] AS is_cs
+        FOR v_top_row IN
+            SELECT idx
             FROM generate_series(1, v_top_count) AS idx
             ORDER BY char_length(v_top_names[idx]) DESC, idx ASC
         LOOP
-            v_lb := CASE WHEN v_rec.tname ~ '^[#+]' THEN '(?<![[:alnum:]_#+])' ELSE '(?<![[:alnum:]_])' END;
-            v_rb := CASE WHEN v_rec.tname ~ '[#+]$' THEN '(?![[:alnum:]_#+])' ELSE '(?![[:alnum:]_])' END;
-            v_pat := v_lb || escape_regex_literal(v_rec.tname) || v_rb;
-            v_flags := CASE WHEN v_rec.is_cs THEN 'g' ELSE 'gi' END;
-            v_masked_no_dates := regexp_replace(v_masked_no_dates, v_pat, '@@TECH_' || v_rec.idx || '@@', v_flags);
+            v_left_bound := CASE WHEN v_top_names[v_top_row.idx] ~ '^[#+]' THEN '(?<![[:alnum:]_#+])' ELSE '(?<![[:alnum:]_])' END;
+            v_right_bound := CASE WHEN v_top_names[v_top_row.idx] ~ '[#+]$' THEN '(?![[:alnum:]_#+])' ELSE '(?![[:alnum:]_])' END;
+            v_pattern := v_left_bound || escape_regex_literal(v_top_names[v_top_row.idx]) || v_right_bound;
+            v_flags := CASE WHEN v_top_cs[v_top_row.idx] THEN 'g' ELSE 'gi' END;
+            v_top_patterns := v_top_patterns || v_pattern;
+            v_top_flags := v_top_flags || v_flags;
+            v_masked_no_dates := regexp_replace(
+                v_masked_no_dates,
+                v_pattern,
+                '@@TECH_' || v_top_row.idx || '@@',
+                v_flags
+            );
         END LOOP;
     END IF;
 
@@ -3263,16 +3274,16 @@ BEGIN
         END IF;
 
         FOR v_idx IN 1 .. v_top_count LOOP
-            v_ph := '@@TECH_' || v_idx || '@@';
-            IF position(v_ph IN v_masked_no_dates) = 0 THEN
+            v_placeholder := '@@TECH_' || v_idx || '@@';
+            IF position(v_placeholder IN v_masked_no_dates) = 0 THEN
                 RETURN QUERY SELECT FALSE, ('missing_top_tech: ' || v_top_names[v_idx])::TEXT; RETURN;
             END IF;
 
             v_exact_matches := 0;
-            v_pat := v_ph || '[^.;,\n@]{0,45}?\m(\d+)\s*(?:/|out\s+of|of)\s*(\d+)\M';
-            FOR v_m IN SELECT m FROM regexp_matches(v_masked_no_dates, v_pat, 'gi') AS m LOOP
-                v_num := (v_m.m[1])::INTEGER;
-                v_den := (v_m.m[2])::INTEGER;
+            v_pattern := v_placeholder || '[^.;,\n@]{0,45}?\m(\d+)\s*(?:/|out\s+of|of)\s*(\d+)\M';
+            FOR v_match IN SELECT matches FROM regexp_matches(v_masked_no_dates, v_pattern, 'gi') AS matches LOOP
+                v_num := (v_match.matches[1])::INTEGER;
+                v_den := (v_match.matches[2])::INTEGER;
                 IF v_num <> v_top_counts[v_idx] OR v_den <> v_cohort_size THEN
                     RETURN QUERY SELECT FALSE, ('altered_tech_count: ' || v_top_names[v_idx])::TEXT; RETURN;
                 END IF;
@@ -3280,10 +3291,10 @@ BEGIN
             END LOOP;
 
             IF v_exact_matches = 0 THEN
-                v_pat := '\m(\d+)\s*(?:/|out\s+of|of)\s*(\d+)\s+(?:of\s+the\s+|junior\s+it\s+)?(?:listings?\s+)?(?:mentioned|included|referenced|named)\s+' || v_ph;
-                FOR v_m IN SELECT m FROM regexp_matches(v_masked_no_dates, v_pat, 'gi') AS m LOOP
-                    v_num := (v_m.m[1])::INTEGER;
-                    v_den := (v_m.m[2])::INTEGER;
+                v_pattern := '\m(\d+)\s*(?:/|out\s+of|of)\s*(\d+)\s+(?:of\s+the\s+|junior\s+it\s+)?(?:listings?\s+)?(?:mentioned|included|referenced|named)\s+' || v_placeholder;
+                FOR v_match IN SELECT matches FROM regexp_matches(v_masked_no_dates, v_pattern, 'gi') AS matches LOOP
+                    v_num := (v_match.matches[1])::INTEGER;
+                    v_den := (v_match.matches[2])::INTEGER;
                     IF v_num <> v_top_counts[v_idx] OR v_den <> v_cohort_size THEN
                         RETURN QUERY SELECT FALSE, ('altered_tech_count: ' || v_top_names[v_idx])::TEXT; RETURN;
                     END IF;
@@ -3310,10 +3321,10 @@ BEGIN
         '\1__COV_FRAC__',
         'gi'
     );
-    FOR v_m IN SELECT m FROM regexp_matches(v_frac_scan, '\m(\d+)\s*(/|out\s+of|of)\s*(\d+)\M', 'gi') AS m LOOP
-        v_num := (v_m.m[1])::INTEGER;
-        v_sep := lower(v_m.m[2]);
-        v_den := (v_m.m[3])::INTEGER;
+    FOR v_match IN SELECT matches FROM regexp_matches(v_frac_scan, '\m(\d+)\s*(/|out\s+of|of)\s*(\d+)\M', 'gi') AS matches LOOP
+        v_num := (v_match.matches[1])::INTEGER;
+        v_sep := lower(v_match.matches[2]);
+        v_den := (v_match.matches[3])::INTEGER;
         IF v_sep = '/' THEN
             IF v_top_count = 0 OR v_den <> v_cohort_size OR NOT (v_num = ANY(v_top_counts)) THEN
                 RETURN QUERY SELECT FALSE, 'unexpected_fraction'::TEXT; RETURN;
@@ -3326,7 +3337,7 @@ BEGIN
     END LOOP;
 
     -- Reject any extra enabled tech_dictionary entry outside the top-5 list, ignoring
-    -- parent/substring tech names of longer reported top-5 technologies and incomplete source names.
+    -- incomplete source names and all reported top-5 technologies (masked longest-first once).
     v_tech_base := v_text_no_dates;
     IF COALESCE(array_length(v_incomplete_sources, 1), 0) > 0 THEN
         FOR v_idx IN 1 .. array_length(v_incomplete_sources, 1) LOOP
@@ -3338,37 +3349,29 @@ BEGIN
             );
         END LOOP;
     END IF;
+    FOR v_pos IN 1 .. COALESCE(array_length(v_top_patterns, 1), 0) LOOP
+        v_tech_base := regexp_replace(
+            v_tech_base,
+            v_top_patterns[v_pos],
+            ' __TOP_TECH__ ',
+            v_top_flags[v_pos]
+        );
+    END LOOP;
 
-    FOR v_td IN
+    FOR v_dict_row IN
         SELECT td.tech_name, td.match_regex, td.strip_regex, td.case_sensitive
         FROM tech_dictionary td
         WHERE td.enabled IS TRUE
           AND NOT (td.tech_name = ANY(v_top_names))
         ORDER BY td.tech_name
     LOOP
-        v_scan := v_tech_base;
-        IF v_top_count > 0 THEN
-            FOR v_rec IN
-                SELECT idx, v_top_names[idx] AS tname, v_top_cs[idx] AS is_cs
-                FROM generate_series(1, v_top_count) AS idx
-                WHERE char_length(v_top_names[idx]) >= char_length(v_td.tech_name)
-                ORDER BY char_length(v_top_names[idx]) DESC, idx ASC
-            LOOP
-                v_lb := CASE WHEN v_rec.tname ~ '^[#+]' THEN '(?<![[:alnum:]_#+])' ELSE '(?<![[:alnum:]_])' END;
-                v_rb := CASE WHEN v_rec.tname ~ '[#+]$' THEN '(?![[:alnum:]_#+])' ELSE '(?![[:alnum:]_])' END;
-                v_pat := v_lb || escape_regex_literal(v_rec.tname) || v_rb;
-                v_flags := CASE WHEN v_rec.is_cs THEN 'g' ELSE 'gi' END;
-                v_scan := regexp_replace(v_scan, v_pat, ' __TOP_TECH__ ', v_flags);
-            END LOOP;
-        END IF;
-
         v_probe := CASE
-            WHEN v_td.strip_regex IS NOT NULL THEN regexp_replace(v_scan, v_td.strip_regex, ' ', 'gi')
-            ELSE v_scan
+            WHEN v_dict_row.strip_regex IS NOT NULL THEN regexp_replace(v_tech_base, v_dict_row.strip_regex, ' ', 'gi')
+            ELSE v_tech_base
         END;
-        IF (v_td.case_sensitive AND v_probe ~ v_td.match_regex)
-           OR (NOT v_td.case_sensitive AND v_probe ~* v_td.match_regex) THEN
-            RETURN QUERY SELECT FALSE, ('unexpected_technology: ' || v_td.tech_name)::TEXT; RETURN;
+        IF (v_dict_row.case_sensitive AND v_probe ~ v_dict_row.match_regex)
+           OR (NOT v_dict_row.case_sensitive AND v_probe ~* v_dict_row.match_regex) THEN
+            RETURN QUERY SELECT FALSE, ('unexpected_technology: ' || v_dict_row.tech_name)::TEXT; RETURN;
         END IF;
     END LOOP;
 
@@ -3382,18 +3385,18 @@ BEGIN
             RETURN QUERY SELECT FALSE, 'false_majority_claim'::TEXT; RETURN;
         END IF;
 
-        FOR v_sent IN
+        FOR v_sentence_row IN
             SELECT s AS sent_text
             FROM regexp_split_to_table(v_masked_no_dates, '[.;!\n]+') AS s
             WHERE s ~* '\m(majority|more than half|over half)\M'
         LOOP
-            v_sent_clean := v_sent.sent_text;
-            FOR v_j IN 1 .. v_top_count LOOP
-                IF v_top_maj[v_j] IS TRUE THEN
+            v_sent_clean := v_sentence_row.sent_text;
+            FOR v_pos IN 1 .. v_top_count LOOP
+                IF v_top_maj[v_pos] IS TRUE THEN
                     v_sent_clean := regexp_replace(
                         v_sent_clean,
-                        '@@TECH_' || v_j || '@@(?:\s*\([^)]*\))?\s*\([^)]*\m(?:majority|more than half|over half)\M[^)]*\)',
-                        '@@TECH_' || v_j || '@@',
+                        '@@TECH_' || v_pos || '@@(?:\s*\([^)]*\))?\s*\([^)]*\m(?:majority|more than half|over half)\M[^)]*\)',
+                        '@@TECH_' || v_pos || '@@',
                         'gi'
                     );
                 END IF;
@@ -3402,9 +3405,9 @@ BEGIN
             IF v_sent_clean ~* '\m(majority|more than half|over half)\M' THEN
                 v_has_maj_tech := FALSE;
                 v_has_non_maj_tech := FALSE;
-                FOR v_j IN 1 .. v_top_count LOOP
-                    IF position('@@TECH_' || v_j || '@@' IN v_sent_clean) > 0 THEN
-                        IF v_top_maj[v_j] IS TRUE THEN
+                FOR v_pos IN 1 .. v_top_count LOOP
+                    IF position('@@TECH_' || v_pos || '@@' IN v_sent_clean) > 0 THEN
+                        IF v_top_maj[v_pos] IS TRUE THEN
                             v_has_maj_tech := TRUE;
                         ELSE
                             v_has_non_maj_tech := TRUE;
@@ -3454,9 +3457,9 @@ DECLARE
     v_ranked_techs JSONB;
     v_summary JSONB;
     v_fallback TEXT;
-    v_llm_configured BOOLEAN := COALESCE(p_llm_configured, FALSE);
     v_endpoint TEXT := NULLIF(BTRIM(COALESCE(p_llm_endpoint, '')), '');
-    v_model TEXT := COALESCE(NULLIF(BTRIM(COALESCE(p_llm_model, '')), ''), 'gpt-4o-mini');
+    v_model TEXT := NULLIF(BTRIM(COALESCE(p_llm_model, '')), '');
+    v_llm_configured BOOLEAN := (COALESCE(p_llm_configured, FALSE) AND v_endpoint IS NOT NULL AND v_model IS NOT NULL);
     v_should_call_llm BOOLEAN;
     v_llm_call_count INTEGER;
     v_fallback_reason TEXT;
@@ -3641,9 +3644,11 @@ DECLARE
     v_updated daily_junior_it_digests%ROWTYPE;
     v_err TEXT := NULLIF(BTRIM(COALESCE(p_llm_error, '')), '');
     v_cand TEXT := NULLIF(BTRIM(COALESCE(p_candidate_text, '')), '');
-    v_fallback TEXT;
     v_check RECORD;
+    v_generation_mode TEXT := 'template_fallback';
     v_reason TEXT;
+    v_message_text TEXT;
+    v_is_valid BOOLEAN := FALSE;
 BEGIN
     SELECT d.* INTO v_existing
     FROM daily_junior_it_digests d
@@ -3681,97 +3686,46 @@ BEGIN
         RETURN;
     END IF;
 
-    v_fallback := render_daily_junior_it_digest_template(v_existing.cohort_summary);
-
     IF v_err IS NOT NULL THEN
         v_reason := 'llm_error: ' || LEFT(v_err, 300);
-        UPDATE daily_junior_it_digests d
-        SET
-            generation_mode = 'template_fallback',
-            fallback_reason = v_reason,
-            message_text = v_fallback,
-            updated_at = NOW()
-        WHERE d.report_date = v_report_date
-        RETURNING * INTO v_updated;
-
-        RETURN QUERY SELECT
-            v_updated.report_date,
-            v_updated.generation_mode,
-            v_updated.fallback_reason,
-            v_updated.llm_call_count,
-            v_updated.delivery_status,
-            v_updated.message_text,
-            FALSE,
-            v_reason;
-        RETURN;
-    END IF;
-
-    IF v_cand IS NULL THEN
+    ELSIF v_cand IS NULL THEN
         v_reason := 'llm_error: empty_response';
-        UPDATE daily_junior_it_digests d
-        SET
-            generation_mode = 'template_fallback',
-            fallback_reason = v_reason,
-            message_text = v_fallback,
-            updated_at = NOW()
-        WHERE d.report_date = v_report_date
-        RETURNING * INTO v_updated;
-
-        RETURN QUERY SELECT
-            v_updated.report_date,
-            v_updated.generation_mode,
-            v_updated.fallback_reason,
-            v_updated.llm_call_count,
-            v_updated.delivery_status,
-            v_updated.message_text,
-            FALSE,
-            v_reason;
-        RETURN;
-    END IF;
-
-    SELECT v.is_valid, v.rejection_reason INTO v_check
-    FROM verify_daily_junior_it_digest_text(v_cand, v_existing.cohort_summary) v;
-
-    IF v_check.is_valid IS TRUE THEN
-        UPDATE daily_junior_it_digests d
-        SET
-            generation_mode = 'llm',
-            fallback_reason = NULL,
-            message_text = v_cand,
-            updated_at = NOW()
-        WHERE d.report_date = v_report_date
-        RETURNING * INTO v_updated;
-
-        RETURN QUERY SELECT
-            v_updated.report_date,
-            v_updated.generation_mode,
-            v_updated.fallback_reason,
-            v_updated.llm_call_count,
-            v_updated.delivery_status,
-            v_updated.message_text,
-            TRUE,
-            NULL::TEXT;
     ELSE
-        v_reason := 'fact_drift: ' || COALESCE(v_check.rejection_reason, 'rejected');
-        UPDATE daily_junior_it_digests d
-        SET
-            generation_mode = 'template_fallback',
-            fallback_reason = v_reason,
-            message_text = v_fallback,
-            updated_at = NOW()
-        WHERE d.report_date = v_report_date
-        RETURNING * INTO v_updated;
+        SELECT v.is_valid, v.rejection_reason INTO v_check
+        FROM verify_daily_junior_it_digest_text(v_cand, v_existing.cohort_summary) v;
 
-        RETURN QUERY SELECT
-            v_updated.report_date,
-            v_updated.generation_mode,
-            v_updated.fallback_reason,
-            v_updated.llm_call_count,
-            v_updated.delivery_status,
-            v_updated.message_text,
-            FALSE,
-            v_reason;
+        IF v_check.is_valid IS TRUE THEN
+            v_generation_mode := 'llm';
+            v_reason := NULL;
+            v_message_text := v_cand;
+            v_is_valid := TRUE;
+        ELSE
+            v_reason := 'fact_drift: ' || COALESCE(v_check.rejection_reason, 'rejected');
+        END IF;
     END IF;
+
+    IF v_generation_mode = 'template_fallback' THEN
+        v_message_text := render_daily_junior_it_digest_template(v_existing.cohort_summary);
+    END IF;
+
+    UPDATE daily_junior_it_digests d
+    SET
+        generation_mode = v_generation_mode,
+        fallback_reason = v_reason,
+        message_text = v_message_text,
+        updated_at = NOW()
+    WHERE d.report_date = v_report_date
+    RETURNING * INTO v_updated;
+
+    RETURN QUERY SELECT
+        v_updated.report_date,
+        v_updated.generation_mode,
+        v_updated.fallback_reason,
+        v_updated.llm_call_count,
+        v_updated.delivery_status,
+        v_updated.message_text,
+        v_is_valid,
+        v_reason;
 END;
 $$;
 

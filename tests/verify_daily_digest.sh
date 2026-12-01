@@ -222,6 +222,25 @@ BEGIN
         RAISE EXCEPTION 'Cohort=1 template rejected (%): %', v_check.rejection_reason, v_rendered;
     END IF;
 
+    -- Top-5 technology shorter than an overlapping parent dictionary entry (PyTorch=7 chars vs AI / LLM=8 chars)
+    v_summary := jsonb_build_object(
+        'report_date', '2024-08-18',
+        'timezone', 'Europe/Rome',
+        'cohort_size', 4,
+        'listings_with_tech', 3,
+        'listings_without_tech', 1,
+        'sources_enabled', 7,
+        'sources_covered', 7,
+        'coverage_status', 'complete',
+        'incomplete_sources', '[]'::jsonb,
+        'ranked_technologies', '[{"tech_name":"PyTorch","mention_count":3,"cohort_size":4,"is_majority":true,"tech_rank":1}]'::jsonb
+    );
+    v_rendered := render_daily_junior_it_digest_template(v_summary);
+    SELECT * INTO v_check FROM verify_daily_junior_it_digest_text(v_rendered, v_summary);
+    IF NOT v_check.is_valid THEN
+        RAISE EXCEPTION 'PyTorch vs AI / LLM template falsely rejected (%): %', v_check.rejection_reason, v_rendered;
+    END IF;
+
     -- Parent/substring tech names + incomplete source names + generic lowercase prose words
     v_summary := jsonb_build_object(
         'report_date', '2024-08-18',
@@ -717,6 +736,13 @@ res_unconf = run_gen("2024-08-15", llm_url="")
 assert res_unconf["generation_mode"] == "template_fallback"
 assert res_unconf["fallback_reason"] == "llm_not_configured"
 assert res_unconf["llm_call_count"] == 0
+assert len(read_logs()) == 5
+
+delete_digest("2024-08-15")
+res_unconf_model = run_gen("2024-08-15", llm_url=base_url, model="")
+assert res_unconf_model["generation_mode"] == "template_fallback"
+assert res_unconf_model["fallback_reason"] == "llm_not_configured"
+assert res_unconf_model["llm_call_count"] == 0
 assert len(read_logs()) == 5
 
 delete_digest("2024-08-15")

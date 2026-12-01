@@ -421,10 +421,10 @@ BEGIN
         RAISE EXCEPTION 'Kubernetes count/rank mismatch: %', v_k8s;
     END IF;
 
-    -- DST boundary check: only dst-in belongs to 2024-03-31 in Europe/Rome
+    -- DST boundary check: only dst-in belongs to 2024-03-31 in Europe/Rome (cohort=1 never sets is_majority)
     SELECT * INTO v_dst FROM get_daily_junior_it_cohort_summary(v_dst_day);
     SELECT * INTO v_rust FROM get_daily_junior_it_tech_counts(v_dst_day) WHERE tech_name = 'Rust';
-    IF v_dst.cohort_size <> 1 OR v_rust.mention_count <> 1 THEN
+    IF v_dst.cohort_size <> 1 OR v_rust.mention_count <> 1 OR v_rust.is_majority IS NOT FALSE THEN
         RAISE EXCEPTION 'DST day cohort mismatch: sum=%, rust=%', v_dst, v_rust;
     END IF;
 
