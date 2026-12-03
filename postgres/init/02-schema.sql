@@ -3827,6 +3827,810 @@ BEGIN
 END;
 $$;
 
+-- 9d. Daily Junior IT Brief & Structured Job Cards (PNG chart + batched LLM cards).
+CREATE TABLE IF NOT EXISTS daily_junior_it_card_runs (
+    report_date DATE PRIMARY KEY,
+    timezone TEXT NOT NULL DEFAULT 'Europe/Rome',
+    cohort_size INTEGER NOT NULL CHECK (cohort_size >= 0),
+    cards_selected INTEGER NOT NULL CHECK (cards_selected >= 0),
+    chart_sent BOOLEAN NOT NULL DEFAULT FALSE,
+    messages_sent INTEGER NOT NULL DEFAULT 0 CHECK (messages_sent >= 0),
+    llm_batch_calls INTEGER NOT NULL DEFAULT 0 CHECK (llm_batch_calls >= 0),
+    llm_cards_enriched INTEGER NOT NULL CHECK (llm_cards_enriched >= 0) DEFAULT 0,
+    fallback_cards INTEGER NOT NULL CHECK (fallback_cards >= 0) DEFAULT 0,
+    delivery_status TEXT NOT NULL DEFAULT 'pending' CHECK (delivery_status IN ('pending', 'delivered', 'failed')),
+    delivered_at TIMESTAMPTZ,
+    delivery_attempts INTEGER NOT NULL DEFAULT 0 CHECK (delivery_attempts >= 0),
+    telegram_chat_id TEXT,
+    last_delivery_error TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT chk_daily_jr_cards_delivery_consistency CHECK ((delivery_status = 'delivered') = (delivered_at IS NOT NULL))
+);
+
+DROP VIEW IF EXISTS v_daily_junior_it_card_runs;
+CREATE VIEW v_daily_junior_it_card_runs
+WITH (security_invoker = true) AS
+SELECT
+    r.report_date,
+    r.timezone,
+    r.cohort_size,
+    r.cards_selected,
+    r.chart_sent,
+    r.messages_sent,
+    r.llm_batch_calls,
+    r.llm_cards_enriched,
+    r.fallback_cards,
+    r.delivery_status,
+    r.delivered_at,
+    r.delivery_attempts,
+    r.telegram_chat_id,
+    r.last_delivery_error,
+    r.created_at,
+    r.updated_at
+FROM daily_junior_it_card_runs r
+ORDER BY r.report_date DESC;
+
+CREATE OR REPLACE FUNCTION escape_telegram_html(p_text TEXT)
+RETURNS TEXT
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+    SELECT replace(
+        replace(
+            replace(
+                replace(COALESCE(p_text, ''), '&', '&amp;'),
+                '<', '&lt;'
+            ),
+            '>', '&gt;'
+        ),
+        '"', '&quot;'
+    );
+$$;
+
+CREATE OR REPLACE FUNCTION prepare_daily_junior_it_brief_chart(
+    p_report_date DATE DEFAULT ((NOW() AT TIME ZONE 'Europe/Rome')::date - 1),
+    p_max_cards INTEGER DEFAULT 15
+)
+RETURNS TABLE (
+    report_date DATE,
+    report_date_iso TEXT,
+    already_delivered BOOLEAN,
+    cohort_size INTEGER,
+    cards_selected INTEGER,
+    should_send BOOLEAN,
+    chart_request_body JSONB,
+    chart_caption TEXT
+)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+#variable_conflict use_column
+DECLARE
+    v_report_date DATE := COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1);
+    v_max_cards INTEGER := GREATEST(1, LEAST(COALESCE(p_max_cards, 15), 25));
+    v_day_start TIMESTAMPTZ := (v_report_date::timestamp AT TIME ZONE 'Europe/Rome');
+    v_day_end TIMESTAMPTZ := ((v_report_date + 1)::timestamp AT TIME ZONE 'Europe/Rome');
+    v_win_start TIMESTAMPTZ := ((v_report_date - 6)::timestamp AT TIME ZONE 'Europe/Rome');
+    v_existing daily_junior_it_card_runs%ROWTYPE;
+    v_cohort_size INTEGER := 0;
+    v_cards_selected INTEGER := 0;
+    v_with_tech INTEGER := 0;
+    v_remote_cnt INTEGER := 0;
+    v_hybrid_cnt INTEGER := 0;
+    v_onsite_cnt INTEGER := 0;
+    v_unspec_cnt INTEGER := 0;
+    v_salary_cnt INTEGER := 0;
+    v_salary_min_eur INTEGER := NULL;
+    v_salary_max_eur INTEGER := NULL;
+    v_7d_cohort INTEGER := 0;
+    v_labels JSONB := '[]'::jsonb;
+    v_data_7d JSONB := '[]'::jsonb;
+    v_data_day JSONB := '[]'::jsonb;
+    v_top_day_text TEXT := NULL;
+    v_work_parts TEXT[] := ARRAY[]::TEXT[];
+    v_work_line TEXT := '';
+    v_salary_line TEXT := '';
+    v_top_line TEXT := '';
+    v_cards_line TEXT := '';
+    v_caption TEXT := '';
+    v_chart_body JSONB := NULL;
+BEGIN
+    SELECT r.* INTO v_existing
+    FROM daily_junior_it_card_runs r
+    WHERE r.report_date = v_report_date;
+
+    IF FOUND AND v_existing.delivery_status = 'delivered' THEN
+        RETURN QUERY SELECT
+            v_existing.report_date,
+            to_char(v_existing.report_date, 'YYYY-MM-DD'),
+            TRUE,
+            v_existing.cohort_size,
+            v_existing.cards_selected,
+            FALSE,
+            NULL::JSONB,
+            ''::TEXT;
+        RETURN;
+    END IF;
+
+    WITH day_cohort AS (
+        SELECT
+            j.source,
+            j.source_id,
+            j.work_mode,
+            j.salary_min_eur_year,
+            j.salary_max_eur_year,
+            EXISTS (
+                SELECT 1
+                FROM v_job_technologies vt
+                WHERE vt.source = j.source AND vt.source_id = j.source_id
+            ) AS has_tech
+        FROM v_job_listings_enriched j
+        WHERE j.seniority = 'Junior / Entry'
+          AND j.role_domain = 'IT'
+          AND j.first_seen >= v_day_start
+          AND j.first_seen < v_day_end
+    )
+    SELECT
+        COUNT(*)::INTEGER,
+        COUNT(*) FILTER (WHERE has_tech)::INTEGER,
+        COUNT(*) FILTER (WHERE work_mode = 'Remote')::INTEGER,
+        COUNT(*) FILTER (WHERE work_mode = 'Hybrid')::INTEGER,
+        COUNT(*) FILTER (WHERE work_mode = 'Onsite')::INTEGER,
+        COUNT(*) FILTER (WHERE work_mode NOT IN ('Remote', 'Hybrid', 'Onsite'))::INTEGER,
+        COUNT(*) FILTER (WHERE salary_min_eur_year IS NOT NULL)::INTEGER,
+        MIN(salary_min_eur_year),
+        MAX(COALESCE(salary_max_eur_year, salary_min_eur_year))
+    INTO
+        v_cohort_size,
+        v_with_tech,
+        v_remote_cnt,
+        v_hybrid_cnt,
+        v_onsite_cnt,
+        v_unspec_cnt,
+        v_salary_cnt,
+        v_salary_min_eur,
+        v_salary_max_eur
+    FROM day_cohort;
+
+    v_cards_selected := LEAST(v_cohort_size, v_max_cards);
+
+    IF v_cohort_size = 0 THEN
+        RETURN QUERY SELECT
+            v_report_date,
+            to_char(v_report_date, 'YYYY-MM-DD'),
+            FALSE,
+            0,
+            0,
+            FALSE,
+            NULL::JSONB,
+            ''::TEXT;
+        RETURN;
+    END IF;
+
+    SELECT COUNT(DISTINCT (j.source, j.source_id))::INTEGER
+    INTO v_7d_cohort
+    FROM v_job_listings_enriched j
+    WHERE j.seniority = 'Junior / Entry'
+      AND j.role_domain = 'IT'
+      AND j.first_seen >= v_win_start
+      AND j.first_seen < v_day_end;
+
+    WITH win_cohort AS (
+        SELECT DISTINCT
+            j.source,
+            j.source_id,
+            (j.first_seen >= v_day_start AND j.first_seen < v_day_end) AS in_day
+        FROM v_job_listings_enriched j
+        WHERE j.seniority = 'Junior / Entry'
+          AND j.role_domain = 'IT'
+          AND j.first_seen >= v_win_start
+          AND j.first_seen < v_day_end
+    ),
+    tech_agg AS (
+        SELECT
+            vt.tech_name,
+            COUNT(DISTINCT (vt.source, vt.source_id))::INTEGER AS cnt_7d,
+            COUNT(DISTINCT (vt.source, vt.source_id)) FILTER (WHERE wc.in_day)::INTEGER AS cnt_day
+        FROM win_cohort wc
+        JOIN v_job_technologies vt
+          ON vt.source = wc.source AND vt.source_id = wc.source_id
+        GROUP BY vt.tech_name
+        ORDER BY cnt_7d DESC, cnt_day DESC, vt.tech_name ASC
+        LIMIT 8
+    )
+    SELECT
+        COALESCE(jsonb_agg(ta.tech_name ORDER BY ta.cnt_7d DESC, ta.cnt_day DESC, ta.tech_name ASC), '["No matched tech"]'::jsonb),
+        COALESCE(jsonb_agg(ta.cnt_7d ORDER BY ta.cnt_7d DESC, ta.cnt_day DESC, ta.tech_name ASC), '[0]'::jsonb),
+        COALESCE(jsonb_agg(ta.cnt_day ORDER BY ta.cnt_7d DESC, ta.cnt_day DESC, ta.tech_name ASC), '[0]'::jsonb)
+    INTO v_labels, v_data_7d, v_data_day
+    FROM tech_agg ta;
+
+    SELECT string_agg(format('%s (%s/%s)', escape_telegram_html(t.tech_name), t.mention_count, t.cohort_size), ', ')
+    INTO v_top_day_text
+    FROM (
+        SELECT dt.tech_name, dt.mention_count, dt.cohort_size
+        FROM get_daily_junior_it_tech_counts(v_report_date) dt
+        LIMIT 5
+    ) t;
+
+    v_chart_body := jsonb_build_object(
+        'width', 900,
+        'height', 480,
+        'backgroundColor', '#0F172A',
+        'format', 'png',
+        'chart', jsonb_build_object(
+            'type', 'horizontalBar',
+            'data', jsonb_build_object(
+                'labels', v_labels,
+                'datasets', jsonb_build_array(
+                    jsonb_build_object(
+                        'label', format('7-day mentions (%s listings)', v_7d_cohort),
+                        'backgroundColor', '#6366F1',
+                        'data', v_data_7d
+                    ),
+                    jsonb_build_object(
+                        'label', format('%s (%s listings)', to_char(v_report_date, 'YYYY-MM-DD'), v_cohort_size),
+                        'backgroundColor', '#10B981',
+                        'data', v_data_day
+                    )
+                )
+            ),
+            'options', jsonb_build_object(
+                'title', jsonb_build_object(
+                    'display', TRUE,
+                    'text', format('Junior IT Top Technologies - %s (7-Day vs Day)', to_char(v_report_date, 'YYYY-MM-DD')),
+                    'fontColor', '#F8FAFC',
+                    'fontSize', 16
+                ),
+                'legend', jsonb_build_object(
+                    'position', 'bottom',
+                    'labels', jsonb_build_object('fontColor', '#E2E8F0')
+                ),
+                'scales', jsonb_build_object(
+                    'xAxes', jsonb_build_array(
+                        jsonb_build_object(
+                            'ticks', jsonb_build_object('beginAtZero', TRUE, 'precision', 0, 'fontColor', '#CBD5E1'),
+                            'gridLines', jsonb_build_object('color', 'rgba(148,163,184,0.2)')
+                        )
+                    ),
+                    'yAxes', jsonb_build_array(
+                        jsonb_build_object(
+                            'ticks', jsonb_build_object('fontColor', '#F8FAFC', 'fontSize', 12),
+                            'gridLines', jsonb_build_object('color', 'rgba(148,163,184,0.1)')
+                        )
+                    )
+                )
+            )
+        )
+    );
+
+    IF v_remote_cnt > 0 THEN v_work_parts := v_work_parts || format('Remote %s', v_remote_cnt); END IF;
+    IF v_hybrid_cnt > 0 THEN v_work_parts := v_work_parts || format('Hybrid %s', v_hybrid_cnt); END IF;
+    IF v_onsite_cnt > 0 THEN v_work_parts := v_work_parts || format('Onsite %s', v_onsite_cnt); END IF;
+    IF v_unspec_cnt > 0 THEN v_work_parts := v_work_parts || format('Unspecified %s', v_unspec_cnt); END IF;
+    IF COALESCE(array_length(v_work_parts, 1), 0) > 0 THEN
+        v_work_line := E'\n• <b>Work mode:</b> ' || array_to_string(v_work_parts, ' · ');
+    END IF;
+
+    IF v_salary_cnt > 0 THEN
+        v_salary_line := format(
+            E'\n• <b>Disclosed pay:</b> %s/%s (€%sk–€%sk/yr)',
+            v_salary_cnt,
+            v_cohort_size,
+            round(v_salary_min_eur / 1000.0)::INTEGER,
+            round(v_salary_max_eur / 1000.0)::INTEGER
+        );
+    ELSE
+        v_salary_line := E'\n• <b>Disclosed pay:</b> none';
+    END IF;
+
+    IF NULLIF(v_top_day_text, '') IS NOT NULL THEN
+        v_top_line := E'\n• <b>Day top tech:</b> ' || LEFT(v_top_day_text, 350);
+    END IF;
+
+    IF v_cards_selected < v_cohort_size THEN
+        v_cards_line := format(E'\n\nShowing top %s of %s structured job cards below.', v_cards_selected, v_cohort_size);
+    ELSE
+        v_cards_line := format(E'\n\nShowing %s structured job %s below.', v_cards_selected, CASE WHEN v_cards_selected = 1 THEN 'card' ELSE 'cards' END);
+    END IF;
+
+    v_caption := format(
+        '<b>Junior IT Daily Brief — %s (Europe/Rome)</b>' || E'\n• <b>Listings:</b> %s (%s with matched tech)%s%s%s%s',
+        to_char(v_report_date, 'YYYY-MM-DD'),
+        v_cohort_size,
+        v_with_tech,
+        v_work_line,
+        v_salary_line,
+        v_top_line,
+        v_cards_line
+    );
+
+    IF char_length(v_caption) > 1000 THEN
+        v_caption := format(
+            '<b>Junior IT Daily Brief — %s (Europe/Rome)</b>' || E'\n• <b>Listings:</b> %s (%s with matched tech)%s%s%s',
+            to_char(v_report_date, 'YYYY-MM-DD'),
+            v_cohort_size,
+            v_with_tech,
+            v_work_line,
+            v_salary_line,
+            v_cards_line
+        );
+    END IF;
+
+    INSERT INTO daily_junior_it_card_runs (
+        report_date,
+        timezone,
+        cohort_size,
+        cards_selected
+    )
+    VALUES (
+        v_report_date,
+        'Europe/Rome',
+        v_cohort_size,
+        v_cards_selected
+    )
+    ON CONFLICT (report_date) DO UPDATE
+    SET
+        cohort_size = EXCLUDED.cohort_size,
+        cards_selected = EXCLUDED.cards_selected,
+        updated_at = NOW()
+    WHERE daily_junior_it_card_runs.delivery_status <> 'delivered';
+
+    RETURN QUERY SELECT
+        v_report_date,
+        to_char(v_report_date, 'YYYY-MM-DD'),
+        FALSE,
+        v_cohort_size,
+        v_cards_selected,
+        TRUE,
+        v_chart_body,
+        v_caption;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION get_daily_junior_it_card_batches(
+    p_report_date DATE DEFAULT ((NOW() AT TIME ZONE 'Europe/Rome')::date - 1),
+    p_batch_size INTEGER DEFAULT 3,
+    p_max_cards INTEGER DEFAULT 15,
+    p_llm_model TEXT DEFAULT NULL
+)
+RETURNS TABLE (
+    report_date DATE,
+    report_date_iso TEXT,
+    batch_index INTEGER,
+    total_batches INTEGER,
+    batch_cards JSONB,
+    llm_request_body JSONB
+)
+LANGUAGE plpgsql
+STABLE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+#variable_conflict use_column
+DECLARE
+    v_report_date DATE := COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1);
+    v_batch_size INTEGER := GREATEST(1, LEAST(COALESCE(p_batch_size, 3), 10));
+    v_max_cards INTEGER := GREATEST(1, LEAST(COALESCE(p_max_cards, 15), 25));
+    v_day_start TIMESTAMPTZ := (v_report_date::timestamp AT TIME ZONE 'Europe/Rome');
+    v_day_end TIMESTAMPTZ := ((v_report_date + 1)::timestamp AT TIME ZONE 'Europe/Rome');
+    v_model TEXT := NULLIF(BTRIM(COALESCE(p_llm_model, '')), '');
+    c_system_prompt CONSTANT TEXT :=
+        'You extract concise, strictly grounded structured summaries for junior IT job postings. '
+        || 'Return ONLY a valid JSON array with one object per card_id in the input (no markdown code fences, no extra text). '
+        || 'Schema for each object: '
+        || '{"card_id": <int>, "role_summary": "<1 short English sentence <=150 chars>", '
+        || '"requirements": ["<up to 5 short items explicitly asked for in description_excerpt>"], '
+        || '"nice_to_have": ["<up to 3 short optional/plus items explicitly marked optional, or []>"], '
+        || '"notes": "<short English note for explicit constraints such as unpaid, internship/working student, contract length, required local language, or onsite/timezone constraint; otherwise null>"}. '
+        || 'Rules: Keep internal reasoning very brief and output the compact JSON array immediately. Use ONLY facts explicitly written in that item''s description_excerpt. Never invent tools, skills, languages, or constraints. '
+        || 'If a description is not in English, translate the summary into concise English and mention any required local language in notes.';
+BEGIN
+    RETURN QUERY
+    WITH selected_cards AS (
+        SELECT
+            ROW_NUMBER() OVER (
+                ORDER BY
+                    (j.salary_min_eur_year IS NOT NULL) DESC,
+                    COALESCE((
+                        SELECT COUNT(*)
+                        FROM v_job_technologies vt
+                        WHERE vt.source = j.source AND vt.source_id = j.source_id
+                    ), 0) DESC,
+                    j.first_seen DESC,
+                    j.source ASC,
+                    j.source_id ASC
+            )::INTEGER AS card_id,
+            j.source,
+            j.source_id,
+            j.title,
+            j.company,
+            j.country_or_area,
+            j.work_mode,
+            j.salary_min_eur_year,
+            j.salary_max_eur_year,
+            j.url,
+            LEFT(clean_job_text(COALESCE(j.description, '')), 2200) AS description_excerpt,
+            COALESCE((
+                SELECT array_agg(vt.tech_name ORDER BY vt.tech_name)
+                FROM v_job_technologies vt
+                WHERE vt.source = j.source AND vt.source_id = j.source_id
+            ), ARRAY[]::TEXT[]) AS matched_techs
+        FROM v_job_listings_enriched j
+        WHERE j.seniority = 'Junior / Entry'
+          AND j.role_domain = 'IT'
+          AND j.first_seen >= v_day_start
+          AND j.first_seen < v_day_end
+        LIMIT v_max_cards
+    ),
+    batched AS (
+        SELECT
+            sc.*,
+            (((sc.card_id - 1) / v_batch_size) + 1)::INTEGER AS b_idx
+        FROM selected_cards sc
+    ),
+    totals AS (
+        SELECT COALESCE(MAX(b.b_idx), 0)::INTEGER AS tot_batches
+        FROM batched b
+    )
+    SELECT
+        v_report_date,
+        to_char(v_report_date, 'YYYY-MM-DD'),
+        b.b_idx,
+        t.tot_batches,
+        jsonb_agg(
+            jsonb_build_object(
+                'card_id', b.card_id,
+                'source', b.source,
+                'source_id', b.source_id,
+                'title', b.title,
+                'company', b.company,
+                'country_or_area', b.country_or_area,
+                'work_mode', b.work_mode,
+                'salary_min_eur_year', b.salary_min_eur_year,
+                'salary_max_eur_year', b.salary_max_eur_year,
+                'url', b.url,
+                'matched_techs', to_jsonb(b.matched_techs)
+            )
+            ORDER BY b.card_id
+        ) AS batch_cards,
+        CASE
+            WHEN v_model IS NULL THEN NULL::JSONB
+            ELSE jsonb_build_object(
+                'model', v_model,
+                'temperature', 0.1,
+                'max_tokens', 4500,
+                'messages', jsonb_build_array(
+                    jsonb_build_object('role', 'system', 'content', c_system_prompt),
+                    jsonb_build_object(
+                        'role', 'user',
+                        'content', jsonb_agg(
+                            jsonb_build_object(
+                                'card_id', b.card_id,
+                                'title', b.title,
+                                'company', b.company,
+                                'location', b.country_or_area,
+                                'work_mode', b.work_mode,
+                                'description_excerpt', b.description_excerpt
+                            )
+                            ORDER BY b.card_id
+                        )::TEXT
+                    )
+                )
+            )
+        END AS llm_request_body
+    FROM batched b
+    CROSS JOIN totals t
+    GROUP BY b.b_idx, t.tot_batches
+    ORDER BY b.b_idx;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION format_daily_junior_it_card_batch_messages(
+    p_report_date DATE,
+    p_batch_cards JSONB,
+    p_llm_raw_content TEXT DEFAULT NULL,
+    p_llm_error TEXT DEFAULT NULL
+)
+RETURNS TABLE (
+    message_index INTEGER,
+    message_html TEXT,
+    llm_enriched_count INTEGER,
+    fallback_count INTEGER,
+    batch_llm_called INTEGER
+)
+LANGUAGE plpgsql
+STABLE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_raw TEXT := NULLIF(BTRIM(COALESCE(p_llm_raw_content, '')), '');
+    v_err TEXT := NULLIF(BTRIM(COALESCE(p_llm_error, '')), '');
+    v_clean TEXT;
+    v_start INTEGER;
+    v_rev_end INTEGER;
+    v_end INTEGER;
+    v_slice TEXT;
+    v_parsed JSONB := NULL;
+    v_llm_attempted INTEGER := CASE WHEN (v_raw IS NOT NULL OR v_err IS NOT NULL) THEN 1 ELSE 0 END;
+    v_llm_enriched INTEGER := 0;
+    v_fallback INTEGER := 0;
+    v_card RECORD;
+    v_card_id INTEGER;
+    v_llm_item JSONB;
+    v_role_summary TEXT;
+    v_reqs TEXT;
+    v_nice TEXT;
+    v_notes TEXT;
+    v_techs TEXT;
+    v_sal_min INTEGER;
+    v_sal_max INTEGER;
+    v_sal_text TEXT;
+    v_url TEXT;
+    v_meta_line TEXT;
+    v_block TEXT;
+    v_blocks TEXT[] := ARRAY[]::TEXT[];
+    v_chunks TEXT[] := ARRAY[]::TEXT[];
+    v_curr TEXT := '';
+    v_idx INTEGER;
+    v_total_chunks INTEGER;
+BEGIN
+    IF p_batch_cards IS NULL OR jsonb_typeof(p_batch_cards) <> 'array' OR jsonb_array_length(p_batch_cards) = 0 THEN
+        RETURN;
+    END IF;
+
+    IF v_err IS NULL AND v_raw IS NOT NULL THEN
+        v_clean := regexp_replace(v_raw, '^\s*```(?:json)?\s*|\s*```\s*$', '', 'gi');
+        v_start := strpos(v_clean, '[');
+        v_rev_end := strpos(reverse(v_clean), ']');
+        IF v_start > 0 AND v_rev_end > 0 THEN
+            v_end := char_length(v_clean) - v_rev_end + 1;
+            IF v_end >= v_start THEN
+                v_slice := substring(v_clean FROM v_start FOR v_end - v_start + 1);
+                BEGIN
+                    v_parsed := v_slice::jsonb;
+                    IF jsonb_typeof(v_parsed) <> 'array' THEN
+                        v_parsed := NULL;
+                    END IF;
+                EXCEPTION WHEN others THEN
+                    v_parsed := NULL;
+                END;
+            END IF;
+        END IF;
+    END IF;
+
+    FOR v_card IN
+        SELECT elem
+        FROM jsonb_array_elements(p_batch_cards) WITH ORDINALITY AS c(elem, ord)
+        ORDER BY c.ord
+    LOOP
+        v_card_id := COALESCE((v_card.elem->>'card_id')::INTEGER, 0);
+        v_sal_min := CASE WHEN (v_card.elem->>'salary_min_eur_year') ~ '^\d+$' THEN (v_card.elem->>'salary_min_eur_year')::INTEGER ELSE NULL END;
+        v_sal_max := CASE WHEN (v_card.elem->>'salary_max_eur_year') ~ '^\d+$' THEN (v_card.elem->>'salary_max_eur_year')::INTEGER ELSE NULL END;
+
+        IF v_sal_min IS NOT NULL THEN
+            IF v_sal_max IS NOT NULL AND v_sal_max <> v_sal_min THEN
+                v_sal_text := format(' · 💰 €%sk–€%sk/yr', round(v_sal_min / 1000.0)::INTEGER, round(v_sal_max / 1000.0)::INTEGER);
+            ELSE
+                v_sal_text := format(' · 💰 €%sk/yr', round(v_sal_min / 1000.0)::INTEGER);
+            END IF;
+        ELSE
+            v_sal_text := '';
+        END IF;
+
+        v_url := BTRIM(COALESCE(v_card.elem->>'url', ''));
+        v_meta_line := format(
+            '📍 %s · 💼 %s%s%s',
+            escape_telegram_html(COALESCE(NULLIF(BTRIM(v_card.elem->>'country_or_area'), ''), 'Not specified')),
+            escape_telegram_html(COALESCE(NULLIF(BTRIM(v_card.elem->>'work_mode'), ''), 'Not specified')),
+            v_sal_text,
+            CASE
+                WHEN v_url ~* '^https?://' THEN format(' · 🔗 <a href="%s">Open</a>', escape_telegram_html(v_url))
+                ELSE ''
+            END
+        );
+
+        SELECT string_agg(escape_telegram_html(BTRIM(t.val)), ', ')
+        INTO v_techs
+        FROM jsonb_array_elements_text(
+            CASE WHEN jsonb_typeof(v_card.elem->'matched_techs') = 'array' THEN v_card.elem->'matched_techs' ELSE '[]'::jsonb END
+        ) WITH ORDINALITY AS t(val, ord)
+        WHERE NULLIF(BTRIM(t.val), '') IS NOT NULL
+          AND t.ord <= 8;
+
+        v_llm_item := NULL;
+        IF v_parsed IS NOT NULL THEN
+            SELECT item
+            INTO v_llm_item
+            FROM jsonb_array_elements(v_parsed) AS item
+            WHERE (item->>'card_id') ~ '^\d+$'
+              AND (item->>'card_id')::INTEGER = v_card_id
+            LIMIT 1;
+        END IF;
+
+        v_role_summary := NULLIF(BTRIM(COALESCE(v_llm_item->>'role_summary', '')), '');
+
+        v_block := format(
+            '<b>#%s · %s — %s</b>' || E'\n' || '%s',
+            v_card_id,
+            escape_telegram_html(LEFT(COALESCE(NULLIF(BTRIM(v_card.elem->>'title'), ''), 'Untitled role'), 120)),
+            escape_telegram_html(LEFT(COALESCE(NULLIF(BTRIM(v_card.elem->>'company'), ''), 'Unknown company'), 80)),
+            v_meta_line
+        );
+
+        IF v_llm_item IS NOT NULL AND v_role_summary IS NOT NULL THEN
+            v_block := v_block || format(E'\n• <b>Role:</b> %s', escape_telegram_html(LEFT(v_role_summary, 180)));
+
+            SELECT string_agg(escape_telegram_html(LEFT(BTRIM(r.val), 60)), ', ')
+            INTO v_reqs
+            FROM jsonb_array_elements_text(
+                CASE WHEN jsonb_typeof(v_llm_item->'requirements') = 'array' THEN v_llm_item->'requirements' ELSE '[]'::jsonb END
+            ) WITH ORDINALITY AS r(val, ord)
+            WHERE NULLIF(BTRIM(r.val), '') IS NOT NULL
+              AND r.ord <= 5;
+            IF NULLIF(v_reqs, '') IS NOT NULL THEN
+                v_block := v_block || format(E'\n• <b>Asked for:</b> %s', v_reqs);
+            END IF;
+
+            SELECT string_agg(escape_telegram_html(LEFT(BTRIM(n.val), 60)), ', ')
+            INTO v_nice
+            FROM jsonb_array_elements_text(
+                CASE WHEN jsonb_typeof(v_llm_item->'nice_to_have') = 'array' THEN v_llm_item->'nice_to_have' ELSE '[]'::jsonb END
+            ) WITH ORDINALITY AS n(val, ord)
+            WHERE NULLIF(BTRIM(n.val), '') IS NOT NULL
+              AND n.ord <= 3;
+            IF NULLIF(v_nice, '') IS NOT NULL THEN
+                v_block := v_block || format(E'\n• <b>Nice to have:</b> %s', v_nice);
+            END IF;
+
+            v_notes := NULLIF(BTRIM(COALESCE(v_llm_item->>'notes', '')), '');
+            IF v_notes IS NOT NULL AND lower(v_notes) NOT IN ('null', 'none', 'n/a', '-') THEN
+                v_block := v_block || format(E'\n• <b>Notes:</b> %s', escape_telegram_html(LEFT(v_notes, 160)));
+            END IF;
+
+            IF NULLIF(v_techs, '') IS NOT NULL THEN
+                v_block := v_block || format(E'\n• <b>Detected tech:</b> %s', v_techs);
+            END IF;
+
+            v_llm_enriched := v_llm_enriched + 1;
+        ELSE
+            v_block := v_block || format(
+                E'\n• <b>Detected tech:</b> %s' || E'\n<i>(Structured summary unavailable; showing extracted metadata)</i>',
+                COALESCE(NULLIF(v_techs, ''), 'None matched')
+            );
+            v_fallback := v_fallback + 1;
+        END IF;
+
+        v_blocks := v_blocks || v_block;
+    END LOOP;
+
+    FOR v_idx IN 1 .. COALESCE(array_length(v_blocks, 1), 0) LOOP
+        IF v_curr = '' THEN
+            v_curr := v_blocks[v_idx];
+        ELSIF char_length(v_curr) + 2 + char_length(v_blocks[v_idx]) <= 3800 THEN
+            v_curr := v_curr || E'\n\n' || v_blocks[v_idx];
+        ELSE
+            v_chunks := v_chunks || v_curr;
+            v_curr := v_blocks[v_idx];
+        END IF;
+    END LOOP;
+    IF v_curr <> '' THEN
+        v_chunks := v_chunks || v_curr;
+    END IF;
+
+    v_total_chunks := COALESCE(array_length(v_chunks, 1), 0);
+    FOR v_idx IN 1 .. v_total_chunks LOOP
+        RETURN QUERY SELECT
+            v_idx,
+            v_chunks[v_idx],
+            CASE WHEN v_idx = 1 THEN v_llm_enriched ELSE 0 END,
+            CASE WHEN v_idx = 1 THEN v_fallback ELSE 0 END,
+            CASE WHEN v_idx = 1 THEN v_llm_attempted ELSE 0 END;
+    END LOOP;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION record_daily_junior_it_cards_outcome(
+    p_report_date DATE,
+    p_chart_sent BOOLEAN,
+    p_messages_sent INTEGER,
+    p_llm_batch_calls INTEGER,
+    p_llm_cards_enriched INTEGER,
+    p_fallback_cards INTEGER,
+    p_telegram_chat_id TEXT DEFAULT NULL,
+    p_delivery_error TEXT DEFAULT NULL
+)
+RETURNS TABLE (
+    report_date DATE,
+    delivery_status TEXT,
+    delivered_at TIMESTAMPTZ,
+    delivery_attempts INTEGER,
+    chart_sent BOOLEAN,
+    messages_sent INTEGER,
+    llm_batch_calls INTEGER,
+    llm_cards_enriched INTEGER,
+    fallback_cards INTEGER,
+    telegram_chat_id TEXT,
+    last_delivery_error TEXT
+)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+#variable_conflict use_column
+DECLARE
+    v_report_date DATE := COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1);
+    v_existing daily_junior_it_card_runs%ROWTYPE;
+    v_updated daily_junior_it_card_runs%ROWTYPE;
+    v_err TEXT := NULLIF(BTRIM(COALESCE(p_delivery_error, '')), '');
+    v_msgs INTEGER := GREATEST(COALESCE(p_messages_sent, 0), 0);
+    v_is_delivered BOOLEAN := (v_err IS NULL AND v_msgs > 0);
+BEGIN
+    SELECT r.* INTO v_existing
+    FROM daily_junior_it_card_runs r
+    WHERE r.report_date = v_report_date
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'No prepared daily card run row found for report_date=%', v_report_date;
+    END IF;
+
+    IF v_existing.delivery_status = 'delivered' THEN
+        RETURN QUERY SELECT
+            v_existing.report_date,
+            v_existing.delivery_status,
+            v_existing.delivered_at,
+            v_existing.delivery_attempts,
+            v_existing.chart_sent,
+            v_existing.messages_sent,
+            v_existing.llm_batch_calls,
+            v_existing.llm_cards_enriched,
+            v_existing.fallback_cards,
+            v_existing.telegram_chat_id,
+            v_existing.last_delivery_error;
+        RETURN;
+    END IF;
+
+    UPDATE daily_junior_it_card_runs r
+    SET
+        chart_sent = COALESCE(p_chart_sent, FALSE),
+        messages_sent = v_msgs,
+        llm_batch_calls = GREATEST(COALESCE(p_llm_batch_calls, 0), 0),
+        llm_cards_enriched = GREATEST(COALESCE(p_llm_cards_enriched, 0), 0),
+        fallback_cards = GREATEST(COALESCE(p_fallback_cards, 0), 0),
+        telegram_chat_id = COALESCE(NULLIF(BTRIM(p_telegram_chat_id), ''), r.telegram_chat_id),
+        delivery_status = CASE WHEN v_is_delivered THEN 'delivered' ELSE 'failed' END,
+        delivered_at = CASE WHEN v_is_delivered THEN NOW() ELSE NULL END,
+        delivery_attempts = r.delivery_attempts + 1,
+        last_delivery_error = CASE
+            WHEN v_is_delivered THEN NULL
+            ELSE LEFT(COALESCE(v_err, 'no_card_messages_sent'), 500)
+        END,
+        updated_at = NOW()
+    WHERE r.report_date = v_report_date
+    RETURNING * INTO v_updated;
+
+    RETURN QUERY SELECT
+        v_updated.report_date,
+        v_updated.delivery_status,
+        v_updated.delivered_at,
+        v_updated.delivery_attempts,
+        v_updated.chart_sent,
+        v_updated.messages_sent,
+        v_updated.llm_batch_calls,
+        v_updated.llm_cards_enriched,
+        v_updated.fallback_cards,
+        v_updated.telegram_chat_id,
+        v_updated.last_delivery_error;
+END;
+$$;
+
 -- 10. Read-only privileges for Grafana reader.
 GRANT SELECT ON job_listings TO grafana_reader;
 GRANT SELECT ON ingestion_checkpoints TO grafana_reader;
@@ -3836,6 +4640,7 @@ GRANT SELECT ON tech_dictionary TO grafana_reader;
 GRANT SELECT ON currency_rates TO grafana_reader;
 GRANT SELECT ON job_technologies TO grafana_reader;
 GRANT SELECT ON daily_junior_it_digests TO grafana_reader;
+GRANT SELECT ON daily_junior_it_card_runs TO grafana_reader;
 GRANT SELECT ON v_job_listings_enriched TO grafana_reader;
 GRANT SELECT ON v_job_locations TO grafana_reader;
 GRANT SELECT ON v_job_technologies TO grafana_reader;
@@ -3843,3 +4648,4 @@ GRANT SELECT ON v_job_listings_table TO grafana_reader;
 GRANT SELECT ON v_source_health TO grafana_reader;
 GRANT SELECT ON v_tech_candidates TO grafana_reader;
 GRANT SELECT ON v_daily_junior_it_digests TO grafana_reader;
+GRANT SELECT ON v_daily_junior_it_card_runs TO grafana_reader;
