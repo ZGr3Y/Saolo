@@ -1,0 +1,568 @@
+{
+  "name": "Daily Junior IT Brief & Cards",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1,
+              "triggerAtHour": 0,
+              "triggerAtMinute": 20
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        0,
+        260
+      ],
+      "id": "c1000001-0001-4000-8000-000000000001",
+      "name": "Schedule Trigger (00:20 Europe/Rome)"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        80
+      ],
+      "id": "c1000001-0001-4000-8000-000000000002",
+      "name": "When clicking Execute workflow"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT *\nFROM prepare_daily_junior_it_brief_chart(\n    COALESCE(NULLIF(BTRIM($1), '')::date, ((NOW() AT TIME ZONE 'Europe/Rome')::date - 1)),\n    15\n);",
+        "options": {
+          "queryReplacement": "={{ [ String($env.DIGEST_REPORT_DATE ?? '') ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        260,
+        170
+      ],
+      "id": "c1000001-0001-4000-8000-000000000003",
+      "name": "Prepare Brief & Chart",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "c2000001-0001-4000-8000-000000000001",
+              "leftValue": "={{ Boolean($json.should_send) && Boolean(String($env.TELEGRAM_CHAT_ID ?? '').trim()) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        500,
+        170
+      ],
+      "id": "c1000001-0001-4000-8000-000000000004",
+      "name": "If Should Send"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ String($env.QUICKCHART_URL ?? '').trim() || 'https://quickchart.io/chart' }}",
+        "sendHeaders": true,
+        "specifyHeaders": "json",
+        "jsonHeaders": "{\"Content-Type\": \"application/json\"}",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.chart_request_body) }}",
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "responseFormat": "file",
+              "outputPropertyName": "chart"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "retryOnFail": false,
+      "onError": "continueRegularOutput",
+      "position": [
+        740,
+        170
+      ],
+      "id": "c1000001-0001-4000-8000-000000000005",
+      "name": "HTTP POST QuickChart PNG"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "c2000001-0001-4000-8000-000000000002",
+              "leftValue": "={{ Boolean($binary && $binary.chart) && String($binary.chart.mimeType ?? '').toLowerCase().startsWith('image/') }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        980,
+        170
+      ],
+      "id": "c1000001-0001-4000-8000-000000000006",
+      "name": "If Chart PNG Ready"
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "sendPhoto",
+        "chatId": "={{ String($env.TELEGRAM_CHAT_ID ?? '').trim() }}",
+        "binaryData": true,
+        "binaryPropertyName": "chart",
+        "additionalFields": {
+          "caption": "={{ $('Prepare Brief & Chart').first().json.chart_caption }}",
+          "parse_mode": "HTML"
+        }
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "retryOnFail": false,
+      "onError": "continueRegularOutput",
+      "position": [
+        1220,
+        60
+      ],
+      "id": "c1000001-0001-4000-8000-000000000007",
+      "name": "Send Telegram Chart Photo",
+      "credentials": {
+        "telegramApi": {
+          "id": "TelegramBotCred1",
+          "name": "Telegram Digest Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "={{ String($env.TELEGRAM_CHAT_ID ?? '').trim() }}",
+        "text": "={{ $('Prepare Brief & Chart').first().json.chart_caption }}",
+        "replyMarkup": "none",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "disable_web_page_preview": true
+        }
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "retryOnFail": false,
+      "onError": "continueRegularOutput",
+      "position": [
+        1220,
+        280
+      ],
+      "id": "c1000001-0001-4000-8000-000000000008",
+      "name": "Send Telegram Brief Fallback",
+      "credentials": {
+        "telegramApi": {
+          "id": "TelegramBotCred1",
+          "name": "Telegram Digest Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT *\nFROM get_daily_junior_it_card_batches($1::date, 3, 15, NULLIF(BTRIM($2), ''));",
+        "options": {
+          "queryReplacement": "={{ [ String($('Prepare Brief & Chart').first().json.report_date_iso ?? ''), String($env.DIGEST_LLM_MODEL ?? '') ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "executeOnce": true,
+      "position": [
+        1480,
+        170
+      ],
+      "id": "c1000001-0001-4000-8000-000000000009",
+      "name": "Get Card Batches",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "c2000001-0001-4000-8000-000000000003",
+              "leftValue": "={{ Boolean($json.llm_request_body) && Boolean(String($env.DIGEST_LLM_BASE_URL ?? '').trim()) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1720,
+        170
+      ],
+      "id": "c1000001-0001-4000-8000-000000000010",
+      "name": "If LLM Configured"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ String($env.DIGEST_LLM_BASE_URL ?? '').trim().replace(/\\/+$/, '') + '/chat/completions' }}",
+        "sendHeaders": true,
+        "specifyHeaders": "json",
+        "jsonHeaders": "={{ JSON.stringify(Object.assign({ 'Content-Type': 'application/json' }, String($env.DIGEST_LLM_API_KEY ?? '').trim() ? { 'Authorization': 'Bearer ' + String($env.DIGEST_LLM_API_KEY ?? '').trim() } : {})) }}",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.llm_request_body) }}",
+        "options": {
+          "timeout": 60000,
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 2000
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "retryOnFail": false,
+      "onError": "continueRegularOutput",
+      "position": [
+        1960,
+        60
+      ],
+      "id": "c1000001-0001-4000-8000-000000000011",
+      "name": "HTTP POST LLM Card Batch"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT *\nFROM format_daily_junior_it_card_batch_messages($1::date, $2::jsonb, NULLIF($3, ''), NULLIF($4, ''));",
+        "options": {
+          "queryReplacement": "={{ [ String($('Get Card Batches').item.json.report_date_iso ?? ''), JSON.stringify($('Get Card Batches').item.json.batch_cards ?? []), $json.batch_cards !== undefined ? '' : ((Number($json.statusCode) === 200 && typeof $json.body?.choices?.[0]?.message?.content === 'string') ? $json.body.choices[0].message.content : ''), $json.batch_cards !== undefined ? '' : ((Number($json.statusCode) === 200 && typeof $json.body?.choices?.[0]?.message?.content === 'string') ? '' : String($json.error?.message ?? (typeof $json.error === 'string' ? $json.error : null) ?? $json.message ?? (Number($json.statusCode) && Number($json.statusCode) !== 200 ? 'http_' + $json.statusCode : 'invalid_llm_response'))) ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        2220,
+        170
+      ],
+      "id": "c1000001-0001-4000-8000-000000000012",
+      "name": "Format Card Messages",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "={{ String($env.TELEGRAM_CHAT_ID ?? '').trim() }}",
+        "text": "={{ String($json.message_html ?? '') }}",
+        "replyMarkup": "none",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "disable_web_page_preview": true
+        }
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "retryOnFail": false,
+      "onError": "continueRegularOutput",
+      "position": [
+        2460,
+        170
+      ],
+      "id": "c1000001-0001-4000-8000-000000000013",
+      "name": "Send Telegram Card Batch",
+      "credentials": {
+        "telegramApi": {
+          "id": "TelegramBotCred1",
+          "name": "Telegram Digest Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT *\nFROM record_daily_junior_it_cards_outcome(\n    $1::date,\n    $2::boolean,\n    $3::integer,\n    $4::integer,\n    $5::integer,\n    $6::integer,\n    NULLIF(BTRIM($7), ''),\n    NULLIF(BTRIM($8), '')\n);",
+        "options": {
+          "queryReplacement": "={{ [ String($('Prepare Brief & Chart').first().json.report_date_iso ?? ''), $('Send Telegram Chart Photo').isExecuted ? $('Send Telegram Chart Photo').all().some(i => i.json.ok === true || (i.json.ok === undefined && !i.json.error && (i.json.message_id !== undefined || i.json.result?.message_id !== undefined))) : false, $('Send Telegram Card Batch').all().filter(i => i.json.ok === true || (i.json.ok === undefined && !i.json.error && (i.json.message_id !== undefined || i.json.result?.message_id !== undefined))).length, $('Format Card Messages').all().reduce((acc, i) => acc + Number(i.json.batch_llm_called ?? 0), 0), $('Format Card Messages').all().reduce((acc, i) => acc + Number(i.json.llm_enriched_count ?? 0), 0), $('Format Card Messages').all().reduce((acc, i) => acc + Number(i.json.fallback_count ?? 0), 0), String($env.TELEGRAM_CHAT_ID ?? '').trim(), $('Send Telegram Card Batch').all().some(i => i.json.ok === true || (i.json.ok === undefined && !i.json.error && (i.json.message_id !== undefined || i.json.result?.message_id !== undefined))) ? '' : String($('Send Telegram Card Batch').all().map(i => i.json.error?.message ?? i.json.error?.description ?? (typeof i.json.error === 'string' ? i.json.error : null) ?? i.json.description ?? i.json.message).find(Boolean) ?? 'Telegram card delivery failed') ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "executeOnce": true,
+      "position": [
+        2700,
+        170
+      ],
+      "id": "c1000001-0001-4000-8000-000000000014",
+      "name": "Record Cards Outcome",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Schedule Trigger (00:20 Europe/Rome)": {
+      "main": [
+        [
+          {
+            "node": "Prepare Brief & Chart",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "When clicking Execute workflow": {
+      "main": [
+        [
+          {
+            "node": "Prepare Brief & Chart",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Brief & Chart": {
+      "main": [
+        [
+          {
+            "node": "If Should Send",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Should Send": {
+      "main": [
+        [
+          {
+            "node": "HTTP POST QuickChart PNG",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "HTTP POST QuickChart PNG": {
+      "main": [
+        [
+          {
+            "node": "If Chart PNG Ready",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Chart PNG Ready": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram Chart Photo",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Telegram Brief Fallback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Telegram Chart Photo": {
+      "main": [
+        [
+          {
+            "node": "Get Card Batches",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Telegram Brief Fallback": {
+      "main": [
+        [
+          {
+            "node": "Get Card Batches",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Card Batches": {
+      "main": [
+        [
+          {
+            "node": "If LLM Configured",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If LLM Configured": {
+      "main": [
+        [
+          {
+            "node": "HTTP POST LLM Card Batch",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Format Card Messages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP POST LLM Card Batch": {
+      "main": [
+        [
+          {
+            "node": "Format Card Messages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Card Messages": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram Card Batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Telegram Card Batch": {
+      "main": [
+        [
+          {
+            "node": "Record Cards Outcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "timezone": "Europe/Rome",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": true,
+    "saveExecutionProgress": false
+  },
+  "id": "DailyJrCards001",
+  "tags": []
+}
+
