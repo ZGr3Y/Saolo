@@ -3471,7 +3471,7 @@ DECLARE
         || '2. Include the exact report_date (YYYY-MM-DD), timezone (Europe/Rome), the phrase "junior IT", and the exact cohort_size. '
         || '3. Include the exact phrase "Most frequently mentioned technologies:" followed by every technology in ranked_technologies (top 5) with its exact mention_count/cohort_size fraction (N/M). Never alter, round, or replace counts with percentages, and never mention any technology not listed in ranked_technologies. '
         || '4. Mention the word "majority" (or "more than half") ONLY for a technology where is_majority is true AND cohort_size >= 2. Never call a technology with mention_count * 2 <= cohort_size a majority. '
-        || '5. Never claim that any technology is a mandatory, required, essential, or must-have skill; state only that counts reflect listing frequency. '
+        || '5. Report every listed technology strictly as an observed mention and finish with the sentence "Counts reflect listing frequency only." Never frame any skill as obligatory, needed, or a precondition, and do not add extra disclaimers. '
         || '6. If coverage_status is "incomplete", explicitly note that source coverage was incomplete, include sources_covered/sources_enabled, and list incomplete_sources. If coverage_status is "complete", do not claim coverage was incomplete or partial.';
 BEGIN
     SELECT d.* INTO v_existing
@@ -3593,7 +3593,7 @@ BEGIN
         v_request_body := jsonb_build_object(
             'model', v_model,
             'temperature', 0.2,
-            'max_tokens', 220,
+            'max_tokens', 1200,
             'messages', jsonb_build_array(
                 jsonb_build_object('role', 'system', 'content', c_system_prompt),
                 jsonb_build_object('role', 'user', 'content', v_summary::TEXT)
