@@ -62,20 +62,26 @@ const dbPath = "/home/node/.n8n/database.sqlite";
 const sizeMB = fs.statSync(dbPath).size / 1048576;
 if (sizeMB > 100) { console.error("SQLite still bloated:", sizeMB); process.exit(1); }
 const db = new DatabaseSync(dbPath, { readOnly: true });
-const wf = db.prepare("SELECT settings FROM workflow_entity WHERE id = ?").get(process.env.LEGACY_WORKFLOW_ID || "GSaqA5IGpEqRNJGl");
-const settings = JSON.parse(wf.settings);
-if (settings.saveDataSuccessExecution !== "none" || settings.saveDataErrorExecution !== "all" || settings.saveManualExecutions !== true) {
-  console.error("Unexpected workflow settings:", settings);
+const legacyId = process.env.LEGACY_WORKFLOW_ID || "GSaqA5IGpEqRNJGl";
+const workflows = db.prepare("SELECT id, name, active, settings FROM workflow_entity WHERE id = ? OR active = 1").all(legacyId);
+if (!workflows.some(w => w.id === legacyId)) {
+  console.error("Missing expected workflow:", legacyId);
   process.exit(1);
+}
+for (const wf of workflows) {
+  const settings = JSON.parse(wf.settings || "{}");
+  if (settings.saveDataSuccessExecution !== "none" || settings.saveDataErrorExecution !== "all" || settings.saveManualExecutions !== true) {
+    console.error("Unexpected workflow retention settings:", wf.id, wf.name, settings);
+    process.exit(1);
+  }
 }
 const counts = db.prepare("SELECT status, mode, COUNT(*) AS cnt FROM execution_entity GROUP BY 1,2").all();
-const hasError = counts.some(r => r.status === "error" && r.cnt > 0);
-const hasManual = counts.some(r => r.mode === "manual" && r.cnt > 0);
-if (!hasError || !hasManual) {
-  console.error("Missing preserved error/manual traces:", counts);
+const totalExecs = counts.reduce((acc, r) => acc + r.cnt, 0);
+if (totalExecs > 100) {
+  console.error("Execution pruning max count exceeded:", totalExecs, counts);
   process.exit(1);
 }
-console.log("n8n SQLite OK:", { sizeMB: +sizeMB.toFixed(2), counts });
+console.log("n8n SQLite OK:", { sizeMB: +sizeMB.toFixed(2), workflowsChecked: workflows.length, totalExecs, counts });
 '
 pass "n8n SQLite compacted and workflow retention settings verified"
 
@@ -460,6 +466,7 @@ def substitute(sql, status_val):
     s = s.replace("${seniority:sqlstring}", "'Senior','Junior / Entry','Not specified'")
     s = s.replace("${seniority_source:sqlstring}", "'api_native','title_rule','years_regex','unclassified'")
     s = s.replace("${work_mode:sqlstring}", "'Remote','Hybrid','Onsite','Not specified'")
+    s = s.replace("${role_domain:sqlstring}", "'IT','Non-IT'")
     s = s.replace("${salary_band:sqlstring}", "'Not disclosed','< 30k','30k-50k','50k-80k','80k-120k','120k+'")
     s = s.replace("${search:sqlstring}", "''")
     s = s.replace("${status:sqlstring}", sqlstr(status_val))

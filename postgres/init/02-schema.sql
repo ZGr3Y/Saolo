@@ -55,6 +55,7 @@ ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS salary_source TEXT;
 ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS salary_min_eur_year INTEGER;
 ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS salary_max_eur_year INTEGER;
 ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS skill_terms TEXT[];
+ALTER TABLE job_listings ADD COLUMN IF NOT EXISTS role_domain TEXT NOT NULL DEFAULT 'Non-IT';
 
 -- Normalize legacy NULL removed/removed_at/board/whitespace before enforcing CHECK constraints.
 UPDATE job_listings
@@ -145,6 +146,11 @@ BEGIN
         ALTER TABLE job_listings
             ADD CONSTRAINT chk_job_listings_seniority_source
             CHECK (seniority_source IN ('api_native', 'title_rule', 'years_regex', 'unclassified'));
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_job_listings_role_domain') THEN
+        ALTER TABLE job_listings
+            ADD CONSTRAINT chk_job_listings_role_domain
+            CHECK (role_domain IN ('IT', 'Non-IT'));
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_job_listings_salary') THEN
         ALTER TABLE job_listings
@@ -302,6 +308,18 @@ SET
 FROM ingestion_checkpoints c
 WHERE (s.source_key = 'greenhouse:gitlab' AND c.source = 'greenhouse')
    OR (s.source_key = 'jobstream' AND c.source = 'jobstream');
+
+-- Per-source daily ingestion coverage log (keyed by Europe/Rome calendar day).
+CREATE TABLE IF NOT EXISTS ingestion_source_daily_status (
+    report_date DATE NOT NULL,
+    source_key TEXT NOT NULL REFERENCES ingestion_sources(source_key) ON DELETE CASCADE,
+    success_runs INTEGER NOT NULL DEFAULT 0 CHECK (success_runs >= 0),
+    error_runs INTEGER NOT NULL DEFAULT 0 CHECK (error_runs >= 0),
+    last_status TEXT NOT NULL,
+    last_error TEXT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (report_date, source_key)
+);
 
 -- 4b. Versioned currency rates used to normalize salaries to EUR. Indicative reference rates:
 -- edit a row (or add a currency) and run SELECT refresh_job_listings_derived(); to re-normalize.
@@ -590,11 +608,12 @@ DECLARE
     v_native_junior_vetoed BOOLEAN;
 BEGIN
     v_years := extract_min_years_experience(p_clean_desc);
-    -- A native "entry" signal is only trusted when the title does not say otherwise: explicit
-    -- senior words, or a manager role without an entry-level noun ("Project Manager" tagged
-    -- Entry-level), fall through to the title rules.
+    -- A native "entry" signal is only trusted when the title and stated years do not say
+    -- otherwise: explicit senior words, a manager role without an entry-level noun ("Project
+    -- Manager" tagged Entry-level), or >= 3 required years fall through.
     v_native_junior_vetoed := v_title ~ c_senior_override
-        OR (v_title ~ c_manager AND v_title !~ c_entry_strong);
+        OR (v_title ~ c_manager AND v_title !~ c_entry_strong)
+        OR COALESCE(v_years, 0) >= 3;
     min_years_experience := v_years;
 
     -- Tier 1: api_native structured metadata. Generic placeholders ('any') are ignored, and
@@ -649,6 +668,7 @@ BEGIN
         ' ', 'g');
 
     IF v_clean !~ c_senior_override
+       AND COALESCE(v_years, 0) < 3
        AND (v_clean ~ c_entry_strong OR (v_clean ~ c_entry_weak AND v_clean !~ '\mlead\M')) THEN
         seniority := 'Junior / Entry';
         seniority_source := 'title_rule';
@@ -694,6 +714,117 @@ BEGIN
     seniority := 'Not specified';
     seniority_source := 'unclassified';
     RETURN NEXT;
+END;
+$$;
+
+-- Deterministic IT vs Non-IT role domain classifier.
+-- Classifies from title (+ structured IT department fallback for generic technical/intern
+-- titles) and NEVER inspects description technology mentions so non-IT roles that merely
+-- mention software products (e.g. Sales with Salesforce/Python) stay 'Non-IT'.
+CREATE OR REPLACE FUNCTION classify_job_role_domain(
+    p_title TEXT,
+    p_department TEXT DEFAULT NULL
+)
+RETURNS TEXT
+LANGUAGE plpgsql
+IMMUTABLE
+PARALLEL SAFE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_title TEXT;
+    v_dept TEXT;
+    v_norm TEXT[];
+    v_idx INTEGER;
+    c_role_nouns CONSTANT TEXT := '\m(engineers?|developers?|programmers?|architects?|analysts?|scientists?|administrators?|admins?|technicians?|specialists?|interns?|internships?|trainees?|apprentices?)\M';
+    c_veto_title CONSTANT TEXT :=
+        '\m('
+        || 'sales|pre-?sales|presales|sdr|bdr|alliances?|partnerships?|revops|commercial|fundrais\w*|\w*vertrieb\w*'
+        || '|business\s+develop\w*|account\s+(?:executive|manager|director|lead|coordinator|specialist|associate|rep\w*)|accountmanagement|key\s+account'
+        || '|revenue\s+(?:operations|systems|analytics)|customer\s+(?:success|support|service|experience|care|insights|operations)|call\s+center|booking\s+manager\w*|kaufmann\w*|kauffrau\w*'
+        || '|marketing\w*|markom|copywrit\w*|seo|sem'
+        || '|content\s+(?:creator\w*|creation|management|market\w*|strateg\w*|writ\w*|specialist\w*)|creative\s+(?:content|strategist)|social\s+media|influencer\s+manager|artist\s+manager'
+        || '|brand|communications?|demand\s+generation|campaigns?|public\s+relations|studio\s+et\s+collection|audience\s+development|design\s+(?:researcher|manager)|design\s+system'
+        || '|recruit\w*|human\s+resources|hrm|rh|ressources\s+humaines|hr\s+systems'
+        || '|talent\s+(?:acquisition|operations|scientist|analytics|partner|specialist|coordinator|sourc\w*)|people\s*(?:&|and)?\s*(?:culture|operations|analytics|partner)|compensation\s*(?:&|and)?\s*benefits'
+        || '|founder''?s\s+associate|office\s+(?:coordination|management|coordinator|&\s*team|admin\w*)|executive\s+assistant|administrative|administrativo|asistente\s+administrativo|admissions\s+coordinator|geschäftsführung'
+        || '|accounts\s+(?:payable|receivable)|accountant\w*|accounting|bookkeep\w*|payroll|tax|transfer\s+pricing'
+        || '|financial\s+(?:crime|risk|analyst|controller|advisor|planning)|fund\s+administration|asset\s+management|credit\s+operations|royalty\s+operations|merchant\s+operations|fraud\s+operations'
+        || '|legal|counsel|counselor|attorney|lawyer|paralegal|regulatory'
+        || '|procurement|supply\s+chain|warehouse|logistics|lagerarbetare|quantity\s+surveyor'
+        || '|clinical\s+research|assistant\s+cra|medical\s+writing|medical\s+research|home\s+health|mental\s+health|rn'
+        || '|r[eé]novation\s+[eé]nerg[eé]tique|stockage\s+d''?[eé]nergie|energy\s+efficiency|m[eé]thodes\s+industrielles|combustion|physical\s+safety'
+        || '|fitting\s*&\s*quality|supplier\s+quality|ads\s+quality|clinical\s+quality|quality\s+(?:evaluator|inspector|rater|control\s+analyst)'
+        || '|language\s+specialist|ai\s+trainers?'
+        || ')\M';
+    c_it_sw CONSTANT TEXT :=
+        '\m(?:'
+        || '(?:software|sw|back[- ]?end|front[- ]?end|full[- ]?stack|fullstack|web|mobile|ios|android|embedded|firmware|application|applications|systems?|platform|api|integrations?'
+        || '|python|java|javascript|typescript|golang|rust|php|ruby|kotlin|scala|elixir|clojure|haskell|react|vue(?:\.?js)?|angular|node(?:\.?js)?|next(?:\.?js)?|django|fastapi|spring\s*boot|laravel|flutter|linux|kubernetes|k8s|docker|terraform|ansible|aws|azure|gcp|sql|postgres(?:ql)?|mysql|redis|mongodb|kafka|spark|snowflake|databricks|airflow|dbt)\s+(?:[/&,-]\s*)?(?:engineers?|engineering|developers?|developing|programmers?|architects?|interns?|internships?|trainees?|apprentices?)'
+        || '|(?:software|sw|back[- ]?end|front[- ]?end|full[- ]?stack|fullstack|web|mobile|ios|android|embedded|firmware|application|applications|platform|api|python|java|javascript|typescript|golang|go|rust|php|ruby|kotlin|swift|scala|elixir|clojure|haskell|react|vue(?:\.?js)?|angular|node(?:\.?js)?|next(?:\.?js)?|django|fastapi|spring\s*boot|laravel|flutter|linux|kubernetes|k8s|docker|terraform|ansible|aws|azure|gcp|sql|postgres(?:ql)?|mysql|redis|mongodb|kafka|spark|snowflake|databricks|airflow|dbt)\s+(?:\w+\s+){0,2}(?:engineers?|developers?|programmers?|architects?)'
+        || '|softwareentwickler\w*|anwendungsentwickler\w*|webentwickler\w*|systemutvecklare|mjukvaruutvecklare|fachinformatiker\w*|sviluppatore\s+(?:software|web|full[- ]?stack|back[- ]?end|front[- ]?end)|d[eé]veloppeur\w*\s+(?:logiciel|web|ia|ai|data|full|back|front|mobile|informatique)'
+        || '|(?:software|sw)\s+dev|developers?'
+        || '|(?:3d\s+graphics|3d\s+vision|flight\s+control|gnc|inertial\s+navigation|drone\s+system\s+validation|terrain\s+following)\M.*\m(?:engineers?|interns?|internships?|developers?)'
+        || '|(?:interns?|internships?|stage|stagiaire|werkstudent\w*|trainee)\M.*\m(?:3d\s+graphics|3d\s+vision|flight\s+control|gnc|inertial\s+navigation|drone\s+system\s+validation|terrain\s+following)'
+        || ')\M';
+    c_it_punct_stack CONSTANT TEXT :=
+        '(?:^|[^[:alnum:]_])(?:c\+\+|c#|\.net)\s+(?:[/&,-]\s*)?(?:\w+\s+){0,2}(?:engineers?|engineering|developers?|programmers?|architects?|interns?|internships?|trainees?|apprentices?)\M';
+    c_it_data CONSTANT TEXT :=
+        '\m(?:'
+        || 'data\s+(?:engineers?|engineering|scientists?|science|analysts?|architects?|developers?|platform|infra\w*)|business\s+data\s+analysts?|bi\s+(?:analysts?|developers?|engineers?)|business\s+intelligence\s*(?:analysts?|developers?|engineers?|interns?|internships?|trainees?)?'
+        || '|analytics\s+(?:engineers?|engineering|analysts?|developers?|scientists?|graduates?|interns?|internships?)|ai\s*(?:/|&|and)?\s*ml\s+(?:engineers?|developers?|scientists?|architects?|interns?|internships?)|ai\s+(?:engineers?|developers?|scientists?|architects?|systems?)|ml\s+(?:engineers?|developers?|scientists?|architects?)|machine\s+learning\s+(?:engineers?|developers?|scientists?|architects?|interns?|internships?)|data\s*&\s*(?:bi|ai|analytics)\s*(?:interns?|internships?|engineers?|analysts?|trainees?)?'
+        || '|analytics\M.*\m(?:graduate|intern|internship|trainee|engineer|developer|analyst|scientist)'
+        || '|(?:intern|internship|stage|stagiaire|werkstudent\w*|trainee)\M.*\m(?:generative\s+ai|stable\s+diffusion|machine\s+learning|deep\s+learning|data\s+science|data\s+engineering|llm\w*|ai/ml|mlops)'
+        || ')\M';
+    c_it_infra CONSTANT TEXT :=
+        '\m(?:'
+        || '(?:cloud|devops|devsecops|mlops|site\s+reliability|sre|infrastructure|network|networks|security|cybersecurity|infosec|appsec|secops|it\s+security|database|dba|qa|quality\s+assurance|software\s+quality|test|testing|automation|sdet|it\s+support|it\s+infrastructure|technical\s+support|tech\s+support|desktop\s+support|application\s+support|production\s+support|release|build)\s+(?:[/&,-]\s*)?(?:engineers?|engineering|developers?|architects?|specialists?|administrators?|admins?|analysts?|technicians?|interns?|internships?|trainees?|apprentices?)'
+        || '|(?:cloud|devops|devsecops|mlops|site\s+reliability|sre|infrastructure|network|networks|security|cybersecurity|infosec|appsec|secops|database|dba|qa|quality\s+assurance|quality|test|testing|automation|sdet|support|implementation|integrations?|release|build)\s+(?:\w+\s+){0,2}(?:engineers?|developers?|architects?)'
+        || '|(?:security|cybersecurity|infosec|appsec|secops|implementation|integrations?)\s+(?:\w+\s+){0,2}(?:analysts?|specialists?|administrators?|admins?|technicians?)'
+        || '|sysadmin|system\s+administrator|systems\s+administrator|helpdesk|help\s+desk|service\s+desk|pentester|penetration\s+tester|soc\s+analyst|it\s+apprentice|it\s+admin\w*|it\s+specialist|it\s+consultant|it\s+technician|it\s+engineer|it\s+analyst|it\s+architect|informationssicherheits\w*|it[- ]sicherheits\w*|cyber\s*security'
+        || ')\M';
+BEGIN
+    v_norm := ARRAY[p_title, p_department];
+    FOR v_idx IN 1 .. 2 LOOP
+        v_norm[v_idx] := LOWER(BTRIM(regexp_replace(
+            replace(replace(replace(replace(replace(COALESCE(v_norm[v_idx], ''), chr(160), ' '), chr(8217), ''''), chr(8216), ''''), '&amp;', '&'), '&#38;', '&'),
+            '\s+', ' ', 'g'
+        )));
+    END LOOP;
+    v_title := v_norm[1];
+    v_dept := v_norm[2];
+
+    IF v_title = '' AND v_dept = '' THEN
+        RETURN 'Non-IT';
+    END IF;
+
+    -- 1. Non-IT veto first: commercial/sales/GTM, marketing/content/communications,
+    -- HR/talent/admin, legal/regulatory/financial-ops (never bare 'finance'), physical/clinical/AI-trainer.
+    IF v_title ~ c_veto_title
+       OR (v_title ~ '\mcompliance\M'
+           AND (v_title !~ '\m(security|cybersecurity|infosec|appsec|secops|devsecops)\M'
+                OR v_title ~ '\m(aml|regulatory|product\s+compliance|coding\s+compliance|auditor|officer)\M')) THEN
+        RETURN 'Non-IT';
+    END IF;
+
+    -- 2. Positive IT role families (EN/DE/FR/SV/NL/IT).
+    IF v_title ~ c_it_sw
+       OR v_title ~ c_it_punct_stack
+       OR v_title ~ c_it_data
+       OR v_title ~ '^analytics\M'
+       OR v_title ~ c_it_infra THEN
+        RETURN 'IT';
+    END IF;
+
+    -- 3. Structured IT department fallback for generic engineering/intern/analyst titles.
+    IF v_dept ~ '\m(it|engineering|development|software|data|analytics|security|sec\s+engineering|infrastructure|devops|platform|platforms|cloud|sre|tech|technology|r&d|research\s*&\s*development|enterprise\s+applications|ai\s+engineering|architecture\s+engineering)\M'
+       AND v_dept !~ '\m(sales|commercial|marketing|talent|people|hr|human\s+resources|finance|legal|compliance|regulatory|customer\s+success|customer\s+support|supply\s+chain|operations\s+and\s+business|field\s+operations|merchant\s+operations|advertising|content)\M'
+       AND v_title ~ c_role_nouns THEN
+        RETURN 'IT';
+    END IF;
+
+    RETURN 'Non-IT';
 END;
 $$;
 
@@ -1008,6 +1139,7 @@ BEGIN
     IF TG_OP = 'INSERT'
        OR NEW.source IS DISTINCT FROM OLD.source
        OR NEW.title IS DISTINCT FROM OLD.title
+       OR NEW.department IS DISTINCT FROM OLD.department
        OR NEW.company IS DISTINCT FROM OLD.company
        OR NEW.location IS DISTINCT FROM OLD.location
        OR NEW.description IS DISTINCT FROM OLD.description
@@ -1028,6 +1160,7 @@ BEGIN
             END
         );
         NEW.country_or_area := derive_job_country_or_area(NEW.source, NEW.location);
+        NEW.role_domain := classify_job_role_domain(NEW.title, NEW.department);
         v_clean_desc := COALESCE(clean_job_text(COALESCE(NEW.description, '')), '');
 
         SELECT c.seniority, c.seniority_source, c.min_years_experience
@@ -1095,6 +1228,7 @@ BEGIN
             s.salary_min_eur_year, s.salary_max_eur_year,
             extract_skill_terms(d.clean_desc) AS skill_terms,
             derive_job_country_or_area(j.source, j.location) AS country_or_area,
+            classify_job_role_domain(j.title, j.department) AS role_domain,
             CASE
                 WHEN j.work_mode = 'Not specified' THEN derive_job_work_mode(j.location, j.title, NULL)
                 ELSE j.work_mode
@@ -1112,6 +1246,7 @@ BEGIN
         min_years_experience = calc.min_years_experience,
         country_or_area = calc.country_or_area,
         work_mode = calc.work_mode,
+        role_domain = calc.role_domain,
         company = calc.company,
         salary_min = calc.salary_min,
         salary_max = calc.salary_max,
@@ -1124,11 +1259,11 @@ BEGIN
     FROM calc
     WHERE j.source = calc.source
       AND j.source_id = calc.source_id
-      AND (j.seniority, j.seniority_source, j.min_years_experience, j.country_or_area, j.work_mode, j.company,
+      AND (j.seniority, j.seniority_source, j.min_years_experience, j.country_or_area, j.work_mode, j.role_domain, j.company,
            j.salary_min, j.salary_max, j.salary_currency, j.salary_period, j.salary_source,
            j.salary_min_eur_year, j.salary_max_eur_year, j.skill_terms)
           IS DISTINCT FROM
-          (calc.seniority, calc.seniority_source, calc.min_years_experience, calc.country_or_area, calc.work_mode, calc.company,
+          (calc.seniority, calc.seniority_source, calc.min_years_experience, calc.country_or_area, calc.work_mode, calc.role_domain, calc.company,
            calc.salary_min, calc.salary_max, calc.salary_currency, calc.salary_period, calc.salary_source,
            calc.salary_min_eur_year, calc.salary_max_eur_year, calc.skill_terms);
 
@@ -1452,6 +1587,50 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION record_ingestion_source_daily_status(
+    p_source_key TEXT,
+    p_status TEXT,
+    p_error TEXT DEFAULT NULL
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_report_date DATE := (NOW() AT TIME ZONE 'Europe/Rome')::date;
+    v_status TEXT := COALESCE(NULLIF(BTRIM(p_status), ''), 'ok');
+    v_err TEXT;
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM ingestion_sources WHERE source_key = p_source_key) THEN
+        RETURN;
+    END IF;
+
+    IF v_status = 'error' THEN
+        v_err := LEFT(COALESCE(NULLIF(BTRIM(p_error), ''), 'Unknown ingestion error'), 1000);
+        INSERT INTO ingestion_source_daily_status (
+            report_date, source_key, success_runs, error_runs, last_status, last_error, updated_at
+        )
+        VALUES (v_report_date, p_source_key, 0, 1, 'error', v_err, NOW())
+        ON CONFLICT (report_date, source_key) DO UPDATE SET
+            error_runs = ingestion_source_daily_status.error_runs + 1,
+            last_status = 'error',
+            last_error = EXCLUDED.last_error,
+            updated_at = NOW();
+    ELSE
+        INSERT INTO ingestion_source_daily_status (
+            report_date, source_key, success_runs, error_runs, last_status, last_error, updated_at
+        )
+        VALUES (v_report_date, p_source_key, 1, 0, v_status, NULL, NOW())
+        ON CONFLICT (report_date, source_key) DO UPDATE SET
+            success_runs = ingestion_source_daily_status.success_runs + 1,
+            last_status = EXCLUDED.last_status,
+            last_error = NULL,
+            updated_at = NOW();
+    END IF;
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION advance_jobstream_checkpoint(
     p_max_event_ts TIMESTAMPTZ,
     p_run_started_at TIMESTAMPTZ,
@@ -1494,6 +1673,10 @@ BEGIN
         consecutive_failures = 0
     WHERE s.source_key = 'jobstream'
     RETURNING s.source_key, s.last_checkpoint, s.last_status, s.last_count, s.total_runs;
+
+    IF FOUND THEN
+        PERFORM record_ingestion_source_daily_status('jobstream', 'ok', NULL);
+    END IF;
 END;
 $$;
 
@@ -1516,6 +1699,10 @@ BEGIN
         last_error_at = NOW(),
         last_error = LEFT(COALESCE(NULLIF(BTRIM(p_error), ''), 'Unknown ingestion error'), 1000)
     WHERE source_key = p_source_key;
+
+    IF FOUND THEN
+        PERFORM record_ingestion_source_daily_status(p_source_key, 'error', p_error);
+    END IF;
 END;
 $$;
 
@@ -1541,6 +1728,10 @@ BEGIN
         total_runs = total_runs + 1,
         consecutive_failures = 0
     WHERE source_key = p_source_key;
+
+    IF FOUND THEN
+        PERFORM record_ingestion_source_daily_status(p_source_key, 'ok', NULL);
+    END IF;
 END;
 $$;
 
@@ -1566,6 +1757,10 @@ BEGIN
         http_304_hits = http_304_hits + 1,
         consecutive_failures = 0
     WHERE source_key = p_source_key;
+
+    IF FOUND THEN
+        PERFORM record_ingestion_source_daily_status(p_source_key, 'not_modified', NULL);
+    END IF;
 END;
 $$;
 
@@ -2238,6 +2433,7 @@ SELECT
     j.min_years_experience,
     j.seniority,
     j.seniority_source,
+    j.role_domain,
     j.salary_min,
     j.salary_max,
     j.salary_currency,
@@ -2261,6 +2457,7 @@ WITH raw_tokens AS (
         j.seniority,
         j.seniority_source,
         j.work_mode,
+        j.role_domain,
         j.removed,
         j.first_seen,
         j.published_at,
@@ -2285,6 +2482,7 @@ SELECT
     seniority,
     seniority_source,
     work_mode,
+    role_domain,
     removed,
     first_seen,
     published_at,
@@ -2306,6 +2504,7 @@ SELECT
     j.seniority,
     j.seniority_source,
     j.work_mode,
+    j.role_domain,
     j.removed,
     j.first_seen,
     j.published_at,
@@ -2344,6 +2543,7 @@ SELECT
     j.seniority,
     j.seniority_source,
     j.work_mode,
+    j.role_domain,
     j.country_or_area,
     j.location,
     COALESCE(string_agg(td.tech_name, ', ' ORDER BY td.tech_name), '') AS technologies,
@@ -2452,16 +2652,1194 @@ WHERE NOT EXISTS (
       AND CASE WHEN td.case_sensitive THEN terms.term ~ td.match_regex ELSE terms.term ~* td.match_regex END
 );
 
+-- 9b. Daily Junior IT cohort, per-technology mention counts, and source coverage read APIs.
+-- All dates use closed/half-open calendar boundaries in Europe/Rome and include both active and
+-- removed rows so historical daily counts match Grafana when Status = All.
+CREATE OR REPLACE FUNCTION get_daily_source_coverage(
+    p_report_date DATE DEFAULT ((NOW() AT TIME ZONE 'Europe/Rome')::date - 1)
+)
+RETURNS TABLE (
+    report_date DATE,
+    sources_enabled INTEGER,
+    sources_covered INTEGER,
+    coverage_status TEXT,
+    incomplete_sources TEXT[]
+)
+LANGUAGE sql
+STABLE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+    WITH params AS (
+        SELECT
+            COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1) AS report_date,
+            (COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1)::timestamp AT TIME ZONE 'Europe/Rome') AS day_start,
+            ((COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1) + 1)::timestamp AT TIME ZONE 'Europe/Rome') AS day_end
+    ),
+    per_source AS (
+        SELECT
+            s.source_key,
+            COALESCE(
+                CASE
+                    WHEN ds.source_key IS NOT NULL THEN
+                        (ds.success_runs > 0 AND ds.last_status <> 'error')
+                    ELSE
+                        NOT COALESCE(
+                            s.last_status = 'error'
+                            AND s.last_error_at >= p.day_start
+                            AND s.last_error_at < p.day_end,
+                            FALSE
+                        )
+                        AND COALESCE(
+                            (s.last_success_at >= p.day_start AND s.last_success_at < p.day_end)
+                            OR EXISTS (
+                                SELECT 1
+                                FROM job_listings j
+                                WHERE j.source = s.connector
+                                  AND (s.board_token = '' OR j.source_board = s.board_token)
+                                  AND j.first_seen >= p.day_start
+                                  AND j.first_seen < p.day_end
+                            ),
+                            FALSE
+                        )
+                END,
+                FALSE
+            ) AS is_covered
+        FROM params p
+        JOIN ingestion_sources s ON s.enabled IS TRUE
+        LEFT JOIN ingestion_source_daily_status ds
+          ON ds.report_date = p.report_date
+         AND ds.source_key = s.source_key
+    )
+    SELECT
+        p.report_date,
+        COUNT(ps.source_key)::INTEGER AS sources_enabled,
+        COUNT(ps.source_key) FILTER (WHERE ps.is_covered IS TRUE)::INTEGER AS sources_covered,
+        CASE
+            WHEN COUNT(ps.source_key) > 0
+             AND COUNT(ps.source_key) FILTER (WHERE ps.is_covered IS TRUE) = COUNT(ps.source_key)
+                THEN 'complete'
+            ELSE 'incomplete'
+        END AS coverage_status,
+        COALESCE(
+            array_agg(ps.source_key ORDER BY ps.source_key)
+                FILTER (WHERE ps.source_key IS NOT NULL AND ps.is_covered IS NOT TRUE),
+            ARRAY[]::TEXT[]
+        ) AS incomplete_sources
+    FROM params p
+    LEFT JOIN per_source ps ON TRUE
+    GROUP BY p.report_date;
+$$;
+
+CREATE OR REPLACE FUNCTION get_daily_junior_it_tech_counts(
+    p_report_date DATE DEFAULT ((NOW() AT TIME ZONE 'Europe/Rome')::date - 1)
+)
+RETURNS TABLE (
+    report_date DATE,
+    tech_name TEXT,
+    category TEXT,
+    mention_count INTEGER,
+    cohort_size INTEGER,
+    is_majority BOOLEAN,
+    tech_rank INTEGER
+)
+LANGUAGE sql
+STABLE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+    WITH params AS (
+        SELECT
+            COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1) AS report_date,
+            (COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1)::timestamp AT TIME ZONE 'Europe/Rome') AS day_start,
+            ((COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1) + 1)::timestamp AT TIME ZONE 'Europe/Rome') AS day_end
+    ),
+    cohort AS (
+        SELECT DISTINCT j.source, j.source_id
+        FROM params p
+        JOIN v_job_listings_enriched j
+          ON j.seniority = 'Junior / Entry'
+         AND j.role_domain = 'IT'
+         AND j.first_seen >= p.day_start
+         AND j.first_seen < p.day_end
+    ),
+    cohort_tot AS (
+        SELECT COUNT(*)::INTEGER AS cohort_size
+        FROM cohort
+    )
+    SELECT
+        p.report_date,
+        vt.tech_name,
+        vt.category,
+        COUNT(DISTINCT (vt.source, vt.source_id))::INTEGER AS mention_count,
+        ct.cohort_size,
+        (ct.cohort_size >= 2 AND COUNT(DISTINCT (vt.source, vt.source_id)) * 2 > ct.cohort_size) AS is_majority,
+        DENSE_RANK() OVER (ORDER BY COUNT(DISTINCT (vt.source, vt.source_id)) DESC)::INTEGER AS tech_rank
+    FROM params p
+    CROSS JOIN cohort_tot ct
+    JOIN v_job_technologies vt
+      ON EXISTS (
+          SELECT 1
+          FROM cohort c
+          WHERE c.source = vt.source AND c.source_id = vt.source_id
+      )
+    GROUP BY p.report_date, vt.tech_name, vt.category, ct.cohort_size
+    ORDER BY mention_count DESC, vt.tech_name ASC;
+$$;
+
+CREATE OR REPLACE FUNCTION get_daily_junior_it_cohort_summary(
+    p_report_date DATE DEFAULT ((NOW() AT TIME ZONE 'Europe/Rome')::date - 1)
+)
+RETURNS TABLE (
+    report_date DATE,
+    timezone TEXT,
+    cohort_size INTEGER,
+    listings_with_tech INTEGER,
+    listings_without_tech INTEGER,
+    sources_enabled INTEGER,
+    sources_covered INTEGER,
+    coverage_status TEXT,
+    incomplete_sources TEXT[],
+    technologies JSONB
+)
+LANGUAGE sql
+STABLE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+    WITH params AS (
+        SELECT
+            COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1) AS report_date,
+            (COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1)::timestamp AT TIME ZONE 'Europe/Rome') AS day_start,
+            ((COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1) + 1)::timestamp AT TIME ZONE 'Europe/Rome') AS day_end
+    ),
+    cohort AS (
+        SELECT DISTINCT j.source, j.source_id
+        FROM params p
+        JOIN v_job_listings_enriched j
+          ON j.seniority = 'Junior / Entry'
+         AND j.role_domain = 'IT'
+         AND j.first_seen >= p.day_start
+         AND j.first_seen < p.day_end
+    ),
+    counts AS (
+        SELECT
+            COUNT(*)::INTEGER AS cohort_size,
+            COUNT(*) FILTER (
+                WHERE EXISTS (
+                    SELECT 1
+                    FROM v_job_technologies vt
+                    WHERE vt.source = c.source AND vt.source_id = c.source_id
+                )
+            )::INTEGER AS listings_with_tech
+        FROM cohort c
+    ),
+    cov AS (
+        SELECT cov_row.*
+        FROM params p
+        CROSS JOIN LATERAL get_daily_source_coverage(p.report_date) cov_row
+    ),
+    techs AS (
+        SELECT
+            COALESCE(
+                jsonb_agg(
+                    jsonb_build_object(
+                        'tech_name', t.tech_name,
+                        'category', t.category,
+                        'mention_count', t.mention_count,
+                        'cohort_size', t.cohort_size,
+                        'is_majority', t.is_majority,
+                        'tech_rank', t.tech_rank
+                    )
+                    ORDER BY t.mention_count DESC, t.tech_name ASC
+                ),
+                '[]'::jsonb
+            ) AS technologies
+        FROM params p
+        CROSS JOIN LATERAL get_daily_junior_it_tech_counts(p.report_date) t
+    )
+    SELECT
+        cov.report_date,
+        'Europe/Rome'::TEXT AS timezone,
+        cnt.cohort_size,
+        cnt.listings_with_tech,
+        (cnt.cohort_size - cnt.listings_with_tech) AS listings_without_tech,
+        cov.sources_enabled,
+        cov.sources_covered,
+        cov.coverage_status,
+        cov.incomplete_sources,
+        techs.technologies
+    FROM counts cnt
+    CROSS JOIN cov
+    CROSS JOIN techs;
+$$;
+
+-- 9c. Persisted daily digest report store, deterministic template, verifier & single-call claim APIs.
+CREATE TABLE IF NOT EXISTS daily_junior_it_digests (
+    report_date DATE PRIMARY KEY,
+    timezone TEXT NOT NULL DEFAULT 'Europe/Rome',
+    cohort_size INTEGER NOT NULL CHECK (cohort_size >= 0),
+    listings_with_tech INTEGER NOT NULL CHECK (listings_with_tech >= 0),
+    coverage_status TEXT NOT NULL CHECK (coverage_status IN ('complete', 'incomplete')),
+    incomplete_sources TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+    cohort_summary JSONB NOT NULL,
+    message_text TEXT NOT NULL,
+    generation_mode TEXT NOT NULL CHECK (generation_mode IN ('llm', 'template_fallback')),
+    fallback_reason TEXT,
+    llm_endpoint TEXT,
+    llm_model TEXT,
+    llm_call_count INTEGER NOT NULL DEFAULT 0 CHECK (llm_call_count BETWEEN 0 AND 1),
+    generated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    delivery_status TEXT NOT NULL DEFAULT 'pending' CHECK (delivery_status IN ('pending', 'delivered', 'failed')),
+    delivered_at TIMESTAMPTZ,
+    delivery_attempts INTEGER NOT NULL DEFAULT 0 CHECK (delivery_attempts >= 0),
+    telegram_chat_id TEXT,
+    telegram_message_id TEXT,
+    last_delivery_error TEXT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT chk_daily_digest_delivery_consistency CHECK ((delivery_status = 'delivered') = (delivered_at IS NOT NULL))
+);
+
+DROP VIEW IF EXISTS v_daily_junior_it_digests;
+CREATE VIEW v_daily_junior_it_digests
+WITH (security_invoker = true) AS
+SELECT
+    d.report_date,
+    d.timezone,
+    d.cohort_size,
+    d.listings_with_tech,
+    (d.cohort_size - d.listings_with_tech) AS listings_without_tech,
+    d.coverage_status,
+    d.incomplete_sources,
+    d.cohort_summary,
+    d.message_text,
+    d.generation_mode,
+    d.fallback_reason,
+    d.llm_endpoint,
+    d.llm_model,
+    d.llm_call_count,
+    d.generated_at,
+    d.delivery_status,
+    d.delivered_at,
+    d.delivery_attempts,
+    d.telegram_chat_id,
+    d.telegram_message_id,
+    d.last_delivery_error,
+    d.updated_at
+FROM daily_junior_it_digests d
+ORDER BY d.report_date DESC;
+
+CREATE OR REPLACE FUNCTION escape_regex_literal(p_text TEXT)
+RETURNS TEXT
+LANGUAGE sql
+IMMUTABLE
+STRICT
+PARALLEL SAFE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+    SELECT replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(
+        p_text,
+        '\', '\\'),
+        '.', '\.'),
+        '+', '\+'),
+        '*', '\*'),
+        '?', '\?'),
+        '^', '\^'),
+        '$', '\$'),
+        '(', '\('),
+        ')', '\)'),
+        '[', '\['),
+        ']', '\]'),
+        '{', '\{'),
+        '}', '\}'),
+        '|', '\|');
+$$;
+
+CREATE OR REPLACE FUNCTION render_daily_junior_it_digest_template(p_summary JSONB)
+RETURNS TEXT
+LANGUAGE plpgsql
+IMMUTABLE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_report_date TEXT := COALESCE(NULLIF(BTRIM(p_summary->>'report_date'), ''), 'unknown-date');
+    v_tz TEXT := COALESCE(NULLIF(BTRIM(p_summary->>'timezone'), ''), 'Europe/Rome');
+    v_cohort_size INTEGER := GREATEST(COALESCE((p_summary->>'cohort_size')::INTEGER, 0), 0);
+    v_listings_with_tech INTEGER := GREATEST(COALESCE((p_summary->>'listings_with_tech')::INTEGER, 0), 0);
+    v_sources_enabled INTEGER := GREATEST(COALESCE((p_summary->>'sources_enabled')::INTEGER, 0), 0);
+    v_sources_covered INTEGER := GREATEST(COALESCE((p_summary->>'sources_covered')::INTEGER, 0), 0);
+    v_coverage_status TEXT := COALESCE(NULLIF(BTRIM(p_summary->>'coverage_status'), ''), 'complete');
+    v_incomplete_list TEXT;
+    v_techs JSONB := COALESCE(p_summary->'ranked_technologies', p_summary->'technologies', '[]'::jsonb);
+    v_tech_items TEXT[] := ARRAY[]::TEXT[];
+    v_maj_items TEXT[] := ARRAY[]::TEXT[];
+    v_tech RECORD;
+    v_tech_clause TEXT;
+    v_maj_clause TEXT := '';
+    v_cov_note TEXT := '';
+    v_listing_noun TEXT;
+BEGIN
+    SELECT COALESCE(string_agg(BTRIM(s.src_val), ', ' ORDER BY s.ord), '')
+    INTO v_incomplete_list
+    FROM jsonb_array_elements_text(
+        CASE WHEN jsonb_typeof(p_summary->'incomplete_sources') = 'array'
+             THEN p_summary->'incomplete_sources'
+             ELSE '[]'::jsonb
+        END
+    ) WITH ORDINALITY AS s(src_val, ord)
+    WHERE BTRIM(s.src_val) <> '';
+
+    IF v_coverage_status = 'incomplete' THEN
+        IF v_incomplete_list <> '' THEN
+            v_cov_note := format(
+                ' Note: source coverage was incomplete (%s/%s enabled sources reported cleanly; missing or errored: %s).',
+                v_sources_covered, v_sources_enabled, v_incomplete_list
+            );
+        ELSE
+            v_cov_note := format(
+                ' Note: source coverage was incomplete (%s/%s enabled sources reported cleanly).',
+                v_sources_covered, v_sources_enabled
+            );
+        END IF;
+    END IF;
+
+    IF v_cohort_size = 0 THEN
+        RETURN format(
+            'Daily Junior IT Digest (%s, %s): 0 junior IT listings were collected across the configured sources.%s',
+            v_report_date, v_tz, v_cov_note
+        );
+    END IF;
+
+    v_listing_noun := CASE WHEN v_cohort_size = 1 THEN 'listing' ELSE 'listings' END;
+
+    IF jsonb_typeof(v_techs) <> 'array' OR jsonb_array_length(v_techs) = 0 THEN
+        RETURN format(
+            'Daily Junior IT Digest (%s, %s): %s junior IT %s collected; none mentioned a recognized dictionary technology.%s',
+            v_report_date, v_tz, v_cohort_size, v_listing_noun, v_cov_note
+        );
+    END IF;
+
+    FOR v_tech IN
+        SELECT
+            t.elem->>'tech_name' AS tech_name,
+            COALESCE((t.elem->>'mention_count')::INTEGER, 0) AS mention_count
+        FROM jsonb_array_elements(v_techs) WITH ORDINALITY AS t(elem, ord)
+        WHERE t.ord <= 5
+          AND NULLIF(BTRIM(t.elem->>'tech_name'), '') IS NOT NULL
+        ORDER BY t.ord
+    LOOP
+        v_tech_items := v_tech_items || format('%s (%s/%s)', v_tech.tech_name, v_tech.mention_count, v_cohort_size);
+        IF v_cohort_size >= 2 AND v_tech.mention_count * 2 > v_cohort_size THEN
+            v_maj_items := v_maj_items || v_tech.tech_name;
+        END IF;
+    END LOOP;
+
+    IF COALESCE(array_length(v_tech_items, 1), 0) = 0 THEN
+        RETURN format(
+            'Daily Junior IT Digest (%s, %s): %s junior IT %s collected; none mentioned a recognized dictionary technology.%s',
+            v_report_date, v_tz, v_cohort_size, v_listing_noun, v_cov_note
+        );
+    ELSIF array_length(v_tech_items, 1) = 1 THEN
+        v_tech_clause := v_tech_items[1];
+    ELSIF array_length(v_tech_items, 1) = 2 THEN
+        v_tech_clause := v_tech_items[1] || ' and ' || v_tech_items[2];
+    ELSE
+        v_tech_clause := array_to_string(v_tech_items[1:array_length(v_tech_items, 1) - 1], ', ')
+                         || ', and ' || v_tech_items[array_length(v_tech_items, 1)];
+    END IF;
+
+    IF COALESCE(array_length(v_maj_items, 1), 0) = 1 THEN
+        v_maj_clause := format(' %s appears in a majority of listings.', v_maj_items[1]);
+    ELSIF COALESCE(array_length(v_maj_items, 1), 0) = 2 THEN
+        v_maj_clause := format(' %s and %s each appear in a majority of listings.', v_maj_items[1], v_maj_items[2]);
+    ELSIF COALESCE(array_length(v_maj_items, 1), 0) > 2 THEN
+        v_maj_clause := format(
+            ' %s, and %s each appear in a majority of listings.',
+            array_to_string(v_maj_items[1:array_length(v_maj_items, 1) - 1], ', '),
+            v_maj_items[array_length(v_maj_items, 1)]
+        );
+    END IF;
+
+    RETURN format(
+        'Daily Junior IT Digest (%s, %s): %s junior IT %s collected (%s with recognized technologies). Most frequently mentioned technologies: %s.%s Counts reflect listing frequency only.%s',
+        v_report_date,
+        v_tz,
+        v_cohort_size,
+        v_listing_noun,
+        v_listings_with_tech,
+        v_tech_clause,
+        v_maj_clause,
+        v_cov_note
+    );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION verify_daily_junior_it_digest_text(
+    p_text TEXT,
+    p_summary JSONB
+)
+RETURNS TABLE (
+    is_valid BOOLEAN,
+    rejection_reason TEXT
+)
+LANGUAGE plpgsql
+STABLE
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_text TEXT := BTRIM(COALESCE(p_text, ''));
+    v_report_date TEXT := BTRIM(COALESCE(p_summary->>'report_date', ''));
+    v_cohort_size INTEGER := GREATEST(COALESCE((p_summary->>'cohort_size')::INTEGER, 0), 0);
+    v_listings_with_tech INTEGER := GREATEST(COALESCE((p_summary->>'listings_with_tech')::INTEGER, 0), 0);
+    v_sources_enabled INTEGER := GREATEST(COALESCE((p_summary->>'sources_enabled')::INTEGER, 0), 0);
+    v_sources_covered INTEGER := GREATEST(COALESCE((p_summary->>'sources_covered')::INTEGER, 0), 0);
+    v_coverage_status TEXT := COALESCE(NULLIF(BTRIM(p_summary->>'coverage_status'), ''), 'complete');
+    v_techs JSONB := COALESCE(p_summary->'ranked_technologies', p_summary->'technologies', '[]'::jsonb);
+    v_incomplete_sources TEXT[] := ARRAY[]::TEXT[];
+    v_top_names TEXT[] := ARRAY[]::TEXT[];
+    v_top_counts INTEGER[] := ARRAY[]::INTEGER[];
+    v_top_maj BOOLEAN[] := ARRAY[]::BOOLEAN[];
+    v_top_cs BOOLEAN[] := ARRAY[]::BOOLEAN[];
+    v_top_patterns TEXT[] := ARRAY[]::TEXT[];
+    v_top_flags TEXT[] := ARRAY[]::TEXT[];
+    v_top_count INTEGER := 0;
+    v_text_no_dates TEXT;
+    v_masked_no_dates TEXT;
+    v_frac_scan TEXT;
+    v_tech_base TEXT;
+    v_probe TEXT;
+    v_sent_clean TEXT;
+    v_pattern TEXT;
+    v_flags TEXT;
+    v_left_bound TEXT;
+    v_right_bound TEXT;
+    v_placeholder TEXT;
+    v_idx INTEGER;
+    v_pos INTEGER;
+    v_exact_matches INTEGER;
+    v_num INTEGER;
+    v_den INTEGER;
+    v_sep TEXT;
+    v_has_maj_tech BOOLEAN;
+    v_has_non_maj_tech BOOLEAN;
+    v_top_row RECORD;
+    v_match RECORD;
+    v_sentence_row RECORD;
+    v_dict_row RECORD;
+BEGIN
+    IF v_text = '' THEN
+        RETURN QUERY SELECT FALSE, 'empty_message'::TEXT; RETURN;
+    END IF;
+    IF char_length(v_text) < 20 OR char_length(v_text) > 1200 THEN
+        RETURN QUERY SELECT FALSE, 'invalid_length'::TEXT; RETURN;
+    END IF;
+    IF v_text ~ '```' THEN
+        RETURN QUERY SELECT FALSE, 'contains_code_fence'::TEXT; RETURN;
+    END IF;
+    IF v_text ~* 'https?://' THEN
+        RETURN QUERY SELECT FALSE, 'contains_url'::TEXT; RETURN;
+    END IF;
+    IF v_text ~* '\m(mandatory|required|must[- ]?have|must know|essential|prerequisite|prerequisites|necessary skill|required skill|need to know|requirements?)\M' THEN
+        RETURN QUERY SELECT FALSE, 'mandatory_skill_claim'::TEXT; RETURN;
+    END IF;
+
+    IF v_report_date = '' OR position(v_report_date IN v_text) = 0 THEN
+        RETURN QUERY SELECT FALSE, 'missing_report_date'::TEXT; RETURN;
+    END IF;
+    IF EXISTS (
+        SELECT 1
+        FROM regexp_matches(v_text, '\m(\d{4}-\d{2}-\d{2})\M', 'g') AS dm
+        WHERE dm[1] <> v_report_date
+    ) THEN
+        RETURN QUERY SELECT FALSE, 'wrong_report_date'::TEXT; RETURN;
+    END IF;
+
+    v_text_no_dates := regexp_replace(v_text, '\m\d{4}-\d{2}-\d{2}\M', ' __DATE__ ', 'g');
+
+    IF v_text !~* '\mjunior\M' OR v_text !~* '\mit\M' THEN
+        RETURN QUERY SELECT FALSE, 'missing_junior_it_label'::TEXT; RETURN;
+    END IF;
+    IF v_text_no_dates !~ ('\m' || v_cohort_size::TEXT || '\M') THEN
+        RETURN QUERY SELECT FALSE, 'missing_cohort_size'::TEXT; RETURN;
+    END IF;
+    IF EXISTS (
+        SELECT 1
+        FROM regexp_matches(
+            v_text_no_dates,
+            '\m(\d+)\s+(?:(?:new|collected|total|tracked|active|daily|eligible)\s+)?junior(?:\s*/\s*entry)?(?:\s+it)?\s+(?:it\s+)?(?:listings?|roles?|postings?|jobs?|offers?|positions?)\M',
+            'gi'
+        ) AS cm
+        WHERE (cm[1])::INTEGER <> v_cohort_size
+    ) OR EXISTS (
+        SELECT 1
+        FROM regexp_matches(
+            v_text_no_dates,
+            '\m(\d+)\s+(?:(?:new|collected|total|tracked|active|daily|eligible)\s+)?junior(?:\s*/\s*entry)?\s+it\M',
+            'gi'
+        ) AS cm
+        WHERE (cm[1])::INTEGER <> v_cohort_size
+    ) OR EXISTS (
+        SELECT 1
+        FROM regexp_matches(v_text_no_dates, '\mcohort(?:\s+size)?\s*[:=]?\s*(\d+)\M', 'gi') AS cm
+        WHERE (cm[1])::INTEGER <> v_cohort_size
+    ) THEN
+        RETURN QUERY SELECT FALSE, 'altered_cohort_size'::TEXT; RETURN;
+    END IF;
+
+    IF v_coverage_status = 'incomplete' THEN
+        IF v_text !~* '(\m(incomplete|partial|missing|unavailable|errored|failed)\M[^.]{0,60}\m(coverage|sources?)\M|\m(coverage|sources?)\M[^.]{0,60}\m(incomplete|partial|missing|unavailable|errored|failed)\M)' THEN
+            RETURN QUERY SELECT FALSE, 'missing_incomplete_coverage_warning'::TEXT; RETURN;
+        END IF;
+    ELSE
+        IF v_text ~* '(\m(incomplete|partial)\M[^.]{0,40}\m(coverage|sources?)\M|\m(coverage|sources?)\M[^.]{0,40}\m(incomplete|partial)\M)'
+           OR (
+               v_text ~* '\m(missing|unavailable|errored|failed)\M[^.]{0,30}\msources?\M'
+               AND v_text !~* '\mno\s+(missing|unavailable|errored|failed)\s+sources?\M'
+           ) THEN
+            RETURN QUERY SELECT FALSE, 'false_incomplete_coverage_claim'::TEXT; RETURN;
+        END IF;
+    END IF;
+
+    SELECT COALESCE(array_agg(BTRIM(s.src_val) ORDER BY char_length(BTRIM(s.src_val)) DESC, s.ord ASC), ARRAY[]::TEXT[])
+    INTO v_incomplete_sources
+    FROM jsonb_array_elements_text(
+        CASE WHEN jsonb_typeof(p_summary->'incomplete_sources') = 'array'
+             THEN p_summary->'incomplete_sources'
+             ELSE '[]'::jsonb
+        END
+    ) WITH ORDINALITY AS s(src_val, ord)
+    WHERE BTRIM(s.src_val) <> '';
+
+    IF jsonb_typeof(v_techs) = 'array' THEN
+        FOR v_top_row IN
+            SELECT
+                BTRIM(t.elem->>'tech_name') AS tech_name,
+                COALESCE((t.elem->>'mention_count')::INTEGER, 0) AS mention_count,
+                COALESCE((SELECT td.case_sensitive FROM tech_dictionary td WHERE td.tech_name = BTRIM(t.elem->>'tech_name')), FALSE) AS case_sensitive
+            FROM jsonb_array_elements(v_techs) WITH ORDINALITY AS t(elem, ord)
+            WHERE t.ord <= 5
+              AND NULLIF(BTRIM(t.elem->>'tech_name'), '') IS NOT NULL
+            ORDER BY t.ord
+        LOOP
+            v_top_names := v_top_names || v_top_row.tech_name;
+            v_top_counts := v_top_counts || v_top_row.mention_count;
+            v_top_maj := v_top_maj || (v_cohort_size >= 2 AND v_top_row.mention_count * 2 > v_cohort_size);
+            v_top_cs := v_top_cs || v_top_row.case_sensitive;
+        END LOOP;
+    END IF;
+    v_top_count := COALESCE(array_length(v_top_names, 1), 0);
+
+    v_masked_no_dates := v_text_no_dates;
+    IF v_top_count > 0 THEN
+        FOR v_top_row IN
+            SELECT idx
+            FROM generate_series(1, v_top_count) AS idx
+            ORDER BY char_length(v_top_names[idx]) DESC, idx ASC
+        LOOP
+            v_left_bound := CASE WHEN v_top_names[v_top_row.idx] ~ '^[#+]' THEN '(?<![[:alnum:]_#+])' ELSE '(?<![[:alnum:]_])' END;
+            v_right_bound := CASE WHEN v_top_names[v_top_row.idx] ~ '[#+]$' THEN '(?![[:alnum:]_#+])' ELSE '(?![[:alnum:]_])' END;
+            v_pattern := v_left_bound || escape_regex_literal(v_top_names[v_top_row.idx]) || v_right_bound;
+            v_flags := CASE WHEN v_top_cs[v_top_row.idx] THEN 'g' ELSE 'gi' END;
+            v_top_patterns := v_top_patterns || v_pattern;
+            v_top_flags := v_top_flags || v_flags;
+            v_masked_no_dates := regexp_replace(
+                v_masked_no_dates,
+                v_pattern,
+                '@@TECH_' || v_top_row.idx || '@@',
+                v_flags
+            );
+        END LOOP;
+    END IF;
+
+    IF v_cohort_size = 0 THEN
+        IF v_text_no_dates !~* '(\m(0|zero|no|none)\M[^.]{0,30}\m(listings?|postings?|roles?|jobs?|offers?)\M|\m(listings?|postings?|roles?|jobs?|offers?)\M[^.]{0,30}\m(0|zero|no|none)\M)' THEN
+            RETURN QUERY SELECT FALSE, 'missing_zero_cohort_statement'::TEXT; RETURN;
+        END IF;
+        IF v_text ~* '\m(majority|more than half|over half)\M' THEN
+            RETURN QUERY SELECT FALSE, 'invalid_majority_empty_cohort'::TEXT; RETURN;
+        END IF;
+    ELSIF v_top_count = 0 THEN
+        IF v_text ~* '\m(majority|more than half|over half)\M' THEN
+            RETURN QUERY SELECT FALSE, 'invalid_majority_no_techs'::TEXT; RETURN;
+        END IF;
+        IF v_text_no_dates !~* '\m(no|none|zero|0|without)\M[^.]{0,50}\m(technolog\w*|tech|tools?|dictionary)\M' THEN
+            RETURN QUERY SELECT FALSE, 'missing_no_tech_statement'::TEXT; RETURN;
+        END IF;
+    ELSE
+        IF v_text !~* '\mmost\s+frequently\s+mentioned\M' THEN
+            RETURN QUERY SELECT FALSE, 'missing_frequency_heading'::TEXT; RETURN;
+        END IF;
+
+        FOR v_idx IN 1 .. v_top_count LOOP
+            v_placeholder := '@@TECH_' || v_idx || '@@';
+            IF position(v_placeholder IN v_masked_no_dates) = 0 THEN
+                RETURN QUERY SELECT FALSE, ('missing_top_tech: ' || v_top_names[v_idx])::TEXT; RETURN;
+            END IF;
+
+            v_exact_matches := 0;
+            v_pattern := v_placeholder || '[^.;,\n@]{0,45}?\m(\d+)\s*(?:/|out\s+of|of)\s*(\d+)\M';
+            FOR v_match IN SELECT matches FROM regexp_matches(v_masked_no_dates, v_pattern, 'gi') AS matches LOOP
+                v_num := (v_match.matches[1])::INTEGER;
+                v_den := (v_match.matches[2])::INTEGER;
+                IF v_num <> v_top_counts[v_idx] OR v_den <> v_cohort_size THEN
+                    RETURN QUERY SELECT FALSE, ('altered_tech_count: ' || v_top_names[v_idx])::TEXT; RETURN;
+                END IF;
+                v_exact_matches := v_exact_matches + 1;
+            END LOOP;
+
+            IF v_exact_matches = 0 THEN
+                v_pattern := '\m(\d+)\s*(?:/|out\s+of|of)\s*(\d+)\s+(?:of\s+the\s+|junior\s+it\s+)?(?:listings?\s+)?(?:mentioned|included|referenced|named)\s+' || v_placeholder;
+                FOR v_match IN SELECT matches FROM regexp_matches(v_masked_no_dates, v_pattern, 'gi') AS matches LOOP
+                    v_num := (v_match.matches[1])::INTEGER;
+                    v_den := (v_match.matches[2])::INTEGER;
+                    IF v_num <> v_top_counts[v_idx] OR v_den <> v_cohort_size THEN
+                        RETURN QUERY SELECT FALSE, ('altered_tech_count: ' || v_top_names[v_idx])::TEXT; RETURN;
+                    END IF;
+                    v_exact_matches := v_exact_matches + 1;
+                END LOOP;
+            END IF;
+
+            IF v_exact_matches = 0 THEN
+                RETURN QUERY SELECT FALSE, ('missing_tech_fraction: ' || v_top_names[v_idx])::TEXT; RETURN;
+            END IF;
+        END LOOP;
+    END IF;
+
+    -- Verify every non-coverage fraction in the message matches the cohort summary.
+    v_frac_scan := regexp_replace(
+        v_masked_no_dates,
+        '\m' || v_sources_covered::TEXT || '\s*(?:/|out\s+of|of)\s*' || v_sources_enabled::TEXT || '(?=\s*(?:\)|,|\.|;)?\s*(?:of\s+)?(?:the\s+)?(?:enabled\s+)?sources?\M)',
+        ' __COV_FRAC__ ',
+        'gi'
+    );
+    v_frac_scan := regexp_replace(
+        v_frac_scan,
+        '(\m(?:coverage|sources?)\M[^.;\n@]{0,45}?)\m' || v_sources_covered::TEXT || '\s*(?:/|out\s+of|of)\s*' || v_sources_enabled::TEXT || '\M',
+        '\1__COV_FRAC__',
+        'gi'
+    );
+    FOR v_match IN SELECT matches FROM regexp_matches(v_frac_scan, '\m(\d+)\s*(/|out\s+of|of)\s*(\d+)\M', 'gi') AS matches LOOP
+        v_num := (v_match.matches[1])::INTEGER;
+        v_sep := lower(v_match.matches[2]);
+        v_den := (v_match.matches[3])::INTEGER;
+        IF v_sep = '/' THEN
+            IF v_top_count = 0 OR v_den <> v_cohort_size OR NOT (v_num = ANY(v_top_counts)) THEN
+                RETURN QUERY SELECT FALSE, 'unexpected_fraction'::TEXT; RETURN;
+            END IF;
+        ELSE
+            IF v_cohort_size = 0 OR v_den <> v_cohort_size OR (NOT (v_num = ANY(v_top_counts)) AND v_num <> v_listings_with_tech) THEN
+                RETURN QUERY SELECT FALSE, 'unexpected_fraction'::TEXT; RETURN;
+            END IF;
+        END IF;
+    END LOOP;
+
+    -- Reject any extra enabled tech_dictionary entry outside the top-5 list, ignoring
+    -- incomplete source names and all reported top-5 technologies (masked longest-first once).
+    v_tech_base := v_text_no_dates;
+    IF COALESCE(array_length(v_incomplete_sources, 1), 0) > 0 THEN
+        FOR v_idx IN 1 .. array_length(v_incomplete_sources, 1) LOOP
+            v_tech_base := regexp_replace(
+                v_tech_base,
+                '(?<![[:alnum:]_])' || escape_regex_literal(v_incomplete_sources[v_idx]) || '(?![[:alnum:]_])',
+                ' __SRC__ ',
+                'gi'
+            );
+        END LOOP;
+    END IF;
+    FOR v_pos IN 1 .. COALESCE(array_length(v_top_patterns, 1), 0) LOOP
+        v_tech_base := regexp_replace(
+            v_tech_base,
+            v_top_patterns[v_pos],
+            ' __TOP_TECH__ ',
+            v_top_flags[v_pos]
+        );
+    END LOOP;
+
+    FOR v_dict_row IN
+        SELECT td.tech_name, td.match_regex, td.strip_regex, td.case_sensitive
+        FROM tech_dictionary td
+        WHERE td.enabled IS TRUE
+          AND NOT (td.tech_name = ANY(v_top_names))
+        ORDER BY td.tech_name
+    LOOP
+        v_probe := CASE
+            WHEN v_dict_row.strip_regex IS NOT NULL THEN regexp_replace(v_tech_base, v_dict_row.strip_regex, ' ', 'gi')
+            ELSE v_tech_base
+        END;
+        IF (v_dict_row.case_sensitive AND v_probe ~ v_dict_row.match_regex)
+           OR (NOT v_dict_row.case_sensitive AND v_probe ~* v_dict_row.match_regex) THEN
+            RETURN QUERY SELECT FALSE, ('unexpected_technology: ' || v_dict_row.tech_name)::TEXT; RETURN;
+        END IF;
+    END LOOP;
+
+    -- Strict majority guard: only allow when cohort_size >= 2, at least one top-5 tech is majority,
+    -- and majority wording is never attached to a non-majority technology.
+    IF v_text ~* '\m(majority|more than half|over half)\M' THEN
+        IF v_cohort_size < 2 THEN
+            RETURN QUERY SELECT FALSE, 'invalid_majority_small_cohort'::TEXT; RETURN;
+        END IF;
+        IF NOT (TRUE = ANY(v_top_maj)) THEN
+            RETURN QUERY SELECT FALSE, 'false_majority_claim'::TEXT; RETURN;
+        END IF;
+
+        FOR v_sentence_row IN
+            SELECT s AS sent_text
+            FROM regexp_split_to_table(v_masked_no_dates, '[.;!\n]+') AS s
+            WHERE s ~* '\m(majority|more than half|over half)\M'
+        LOOP
+            v_sent_clean := v_sentence_row.sent_text;
+            FOR v_pos IN 1 .. v_top_count LOOP
+                IF v_top_maj[v_pos] IS TRUE THEN
+                    v_sent_clean := regexp_replace(
+                        v_sent_clean,
+                        '@@TECH_' || v_pos || '@@(?:\s*\([^)]*\))?\s*\([^)]*\m(?:majority|more than half|over half)\M[^)]*\)',
+                        '@@TECH_' || v_pos || '@@',
+                        'gi'
+                    );
+                END IF;
+            END LOOP;
+
+            IF v_sent_clean ~* '\m(majority|more than half|over half)\M' THEN
+                v_has_maj_tech := FALSE;
+                v_has_non_maj_tech := FALSE;
+                FOR v_pos IN 1 .. v_top_count LOOP
+                    IF position('@@TECH_' || v_pos || '@@' IN v_sent_clean) > 0 THEN
+                        IF v_top_maj[v_pos] IS TRUE THEN
+                            v_has_maj_tech := TRUE;
+                        ELSE
+                            v_has_non_maj_tech := TRUE;
+                        END IF;
+                    END IF;
+                END LOOP;
+                IF v_has_non_maj_tech OR NOT v_has_maj_tech THEN
+                    RETURN QUERY SELECT FALSE, 'wrong_tech_majority_claim'::TEXT; RETURN;
+                END IF;
+            END IF;
+        END LOOP;
+    END IF;
+
+    RETURN QUERY SELECT TRUE, NULL::TEXT;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION prepare_daily_junior_it_digest(
+    p_report_date DATE DEFAULT ((NOW() AT TIME ZONE 'Europe/Rome')::date - 1),
+    p_llm_configured BOOLEAN DEFAULT FALSE,
+    p_llm_endpoint TEXT DEFAULT NULL,
+    p_llm_model TEXT DEFAULT NULL
+)
+RETURNS TABLE (
+    report_date DATE,
+    already_persisted BOOLEAN,
+    should_call_llm BOOLEAN,
+    should_deliver BOOLEAN,
+    generation_mode TEXT,
+    fallback_reason TEXT,
+    llm_call_count INTEGER,
+    delivery_status TEXT,
+    message_text TEXT,
+    cohort_summary JSONB,
+    llm_request_body JSONB
+)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+#variable_conflict use_column
+DECLARE
+    v_report_date DATE := COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1);
+    v_existing daily_junior_it_digests%ROWTYPE;
+    v_inserted daily_junior_it_digests%ROWTYPE;
+    v_raw RECORD;
+    v_ranked_techs JSONB;
+    v_summary JSONB;
+    v_fallback TEXT;
+    v_endpoint TEXT := NULLIF(BTRIM(COALESCE(p_llm_endpoint, '')), '');
+    v_model TEXT := NULLIF(BTRIM(COALESCE(p_llm_model, '')), '');
+    v_llm_configured BOOLEAN := (COALESCE(p_llm_configured, FALSE) AND v_endpoint IS NOT NULL AND v_model IS NOT NULL);
+    v_should_call_llm BOOLEAN;
+    v_llm_call_count INTEGER;
+    v_fallback_reason TEXT;
+    v_request_body JSONB;
+    c_system_prompt CONSTANT TEXT :=
+        'You write a concise, factual daily English Telegram digest summarizing technologies mentioned in junior IT job listings using ONLY the aggregated JSON metrics provided. '
+        || 'Rules: '
+        || '1. Write one short plain-text English paragraph (under 900 characters). Do not use markdown code fences, bullet lists, or URLs. '
+        || '2. Include the exact report_date (YYYY-MM-DD), timezone (Europe/Rome), the phrase "junior IT", and the exact cohort_size. '
+        || '3. Include the exact phrase "Most frequently mentioned technologies:" followed by every technology in ranked_technologies (top 5) with its exact mention_count/cohort_size fraction (N/M). Never alter, round, or replace counts with percentages, and never mention any technology not listed in ranked_technologies. '
+        || '4. Mention the word "majority" (or "more than half") ONLY for a technology where is_majority is true AND cohort_size >= 2. Never call a technology with mention_count * 2 <= cohort_size a majority. '
+        || '5. Report every listed technology strictly as an observed mention and finish with the sentence "Counts reflect listing frequency only." Never frame any skill as obligatory, needed, or a precondition, and do not add extra disclaimers. '
+        || '6. If coverage_status is "incomplete", explicitly note that source coverage was incomplete, include sources_covered/sources_enabled, and list incomplete_sources. If coverage_status is "complete", do not claim coverage was incomplete or partial.';
+BEGIN
+    SELECT d.* INTO v_existing
+    FROM daily_junior_it_digests d
+    WHERE d.report_date = v_report_date;
+
+    IF FOUND THEN
+        RETURN QUERY SELECT
+            v_existing.report_date,
+            TRUE,
+            FALSE,
+            (v_existing.delivery_status <> 'delivered'),
+            v_existing.generation_mode,
+            v_existing.fallback_reason,
+            v_existing.llm_call_count,
+            v_existing.delivery_status,
+            v_existing.message_text,
+            v_existing.cohort_summary,
+            NULL::JSONB;
+        RETURN;
+    END IF;
+
+    SELECT s.* INTO v_raw
+    FROM get_daily_junior_it_cohort_summary(v_report_date) s;
+
+    SELECT COALESCE(
+        jsonb_agg(
+            jsonb_build_object(
+                'tech_name', t.elem->>'tech_name',
+                'mention_count', (t.elem->>'mention_count')::INTEGER,
+                'cohort_size', (t.elem->>'cohort_size')::INTEGER,
+                'is_majority', (t.elem->>'is_majority')::BOOLEAN,
+                'tech_rank', (t.elem->>'tech_rank')::INTEGER
+            )
+            ORDER BY t.ord
+        ),
+        '[]'::jsonb
+    )
+    INTO v_ranked_techs
+    FROM jsonb_array_elements(COALESCE(v_raw.technologies, '[]'::jsonb)) WITH ORDINALITY AS t(elem, ord)
+    WHERE t.ord <= 5;
+
+    v_summary := jsonb_build_object(
+        'report_date', v_raw.report_date::TEXT,
+        'timezone', v_raw.timezone,
+        'cohort_size', v_raw.cohort_size,
+        'listings_with_tech', v_raw.listings_with_tech,
+        'listings_without_tech', v_raw.listings_without_tech,
+        'sources_enabled', v_raw.sources_enabled,
+        'sources_covered', v_raw.sources_covered,
+        'coverage_status', v_raw.coverage_status,
+        'incomplete_sources', to_jsonb(COALESCE(v_raw.incomplete_sources, ARRAY[]::TEXT[])),
+        'ranked_technologies', v_ranked_techs
+    );
+
+    v_fallback := render_daily_junior_it_digest_template(v_summary);
+    v_should_call_llm := (v_llm_configured IS TRUE AND v_raw.cohort_size > 0);
+    v_llm_call_count := CASE WHEN v_should_call_llm THEN 1 ELSE 0 END;
+    v_fallback_reason := CASE
+        WHEN v_should_call_llm THEN 'llm_in_flight'
+        WHEN v_raw.cohort_size = 0 THEN 'empty_cohort'
+        ELSE 'llm_not_configured'
+    END;
+
+    INSERT INTO daily_junior_it_digests (
+        report_date,
+        timezone,
+        cohort_size,
+        listings_with_tech,
+        coverage_status,
+        incomplete_sources,
+        cohort_summary,
+        message_text,
+        generation_mode,
+        fallback_reason,
+        llm_endpoint,
+        llm_model,
+        llm_call_count
+    )
+    VALUES (
+        v_raw.report_date,
+        v_raw.timezone,
+        v_raw.cohort_size,
+        v_raw.listings_with_tech,
+        v_raw.coverage_status,
+        COALESCE(v_raw.incomplete_sources, ARRAY[]::TEXT[]),
+        v_summary,
+        v_fallback,
+        'template_fallback',
+        v_fallback_reason,
+        CASE WHEN v_llm_configured THEN v_endpoint ELSE NULL END,
+        CASE WHEN v_llm_configured THEN v_model ELSE NULL END,
+        v_llm_call_count
+    )
+    ON CONFLICT (report_date) DO NOTHING
+    RETURNING * INTO v_inserted;
+
+    IF NOT FOUND THEN
+        SELECT d.* INTO v_existing
+        FROM daily_junior_it_digests d
+        WHERE d.report_date = v_report_date;
+
+        RETURN QUERY SELECT
+            v_existing.report_date,
+            TRUE,
+            FALSE,
+            (v_existing.delivery_status <> 'delivered'),
+            v_existing.generation_mode,
+            v_existing.fallback_reason,
+            v_existing.llm_call_count,
+            v_existing.delivery_status,
+            v_existing.message_text,
+            v_existing.cohort_summary,
+            NULL::JSONB;
+        RETURN;
+    END IF;
+
+    IF v_should_call_llm THEN
+        v_request_body := jsonb_build_object(
+            'model', v_model,
+            'temperature', 0.2,
+            'max_tokens', 1200,
+            'messages', jsonb_build_array(
+                jsonb_build_object('role', 'system', 'content', c_system_prompt),
+                jsonb_build_object('role', 'user', 'content', v_summary::TEXT)
+            )
+        );
+    ELSE
+        v_request_body := NULL::JSONB;
+    END IF;
+
+    RETURN QUERY SELECT
+        v_inserted.report_date,
+        FALSE,
+        v_should_call_llm,
+        TRUE,
+        v_inserted.generation_mode,
+        v_inserted.fallback_reason,
+        v_inserted.llm_call_count,
+        v_inserted.delivery_status,
+        v_inserted.message_text,
+        v_inserted.cohort_summary,
+        v_request_body;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION finalize_daily_junior_it_digest(
+    p_report_date DATE,
+    p_candidate_text TEXT DEFAULT NULL,
+    p_llm_error TEXT DEFAULT NULL
+)
+RETURNS TABLE (
+    report_date DATE,
+    generation_mode TEXT,
+    fallback_reason TEXT,
+    llm_call_count INTEGER,
+    delivery_status TEXT,
+    message_text TEXT,
+    is_valid BOOLEAN,
+    validation_reason TEXT
+)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+#variable_conflict use_column
+DECLARE
+    v_report_date DATE := COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1);
+    v_existing daily_junior_it_digests%ROWTYPE;
+    v_updated daily_junior_it_digests%ROWTYPE;
+    v_err TEXT := NULLIF(BTRIM(COALESCE(p_llm_error, '')), '');
+    v_cand TEXT := NULLIF(BTRIM(COALESCE(p_candidate_text, '')), '');
+    v_check RECORD;
+    v_generation_mode TEXT := 'template_fallback';
+    v_reason TEXT;
+    v_message_text TEXT;
+    v_is_valid BOOLEAN := FALSE;
+BEGIN
+    SELECT d.* INTO v_existing
+    FROM daily_junior_it_digests d
+    WHERE d.report_date = v_report_date
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'No prepared daily digest row found for report_date=%', v_report_date;
+    END IF;
+
+    -- Protect already-finalized digests (especially 'llm') from accidental duplicate overwrites.
+    IF v_existing.generation_mode = 'llm' AND v_existing.fallback_reason IS NULL THEN
+        RETURN QUERY SELECT
+            v_existing.report_date,
+            v_existing.generation_mode,
+            v_existing.fallback_reason,
+            v_existing.llm_call_count,
+            v_existing.delivery_status,
+            v_existing.message_text,
+            TRUE,
+            NULL::TEXT;
+        RETURN;
+    END IF;
+
+    IF v_existing.fallback_reason IS DISTINCT FROM 'llm_in_flight' THEN
+        RETURN QUERY SELECT
+            v_existing.report_date,
+            v_existing.generation_mode,
+            v_existing.fallback_reason,
+            v_existing.llm_call_count,
+            v_existing.delivery_status,
+            v_existing.message_text,
+            FALSE,
+            v_existing.fallback_reason;
+        RETURN;
+    END IF;
+
+    IF v_err IS NOT NULL THEN
+        v_reason := 'llm_error: ' || LEFT(v_err, 300);
+    ELSIF v_cand IS NULL THEN
+        v_reason := 'llm_error: empty_response';
+    ELSE
+        SELECT v.is_valid, v.rejection_reason INTO v_check
+        FROM verify_daily_junior_it_digest_text(v_cand, v_existing.cohort_summary) v;
+
+        IF v_check.is_valid IS TRUE THEN
+            v_generation_mode := 'llm';
+            v_reason := NULL;
+            v_message_text := v_cand;
+            v_is_valid := TRUE;
+        ELSE
+            v_reason := 'fact_drift: ' || COALESCE(v_check.rejection_reason, 'rejected');
+        END IF;
+    END IF;
+
+    IF v_generation_mode = 'template_fallback' THEN
+        v_message_text := render_daily_junior_it_digest_template(v_existing.cohort_summary);
+    END IF;
+
+    UPDATE daily_junior_it_digests d
+    SET
+        generation_mode = v_generation_mode,
+        fallback_reason = v_reason,
+        message_text = v_message_text,
+        updated_at = NOW()
+    WHERE d.report_date = v_report_date
+    RETURNING * INTO v_updated;
+
+    RETURN QUERY SELECT
+        v_updated.report_date,
+        v_updated.generation_mode,
+        v_updated.fallback_reason,
+        v_updated.llm_call_count,
+        v_updated.delivery_status,
+        v_updated.message_text,
+        v_is_valid,
+        v_reason;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION mark_daily_digest_delivered(
+    p_report_date DATE,
+    p_telegram_chat_id TEXT DEFAULT NULL,
+    p_telegram_message_id TEXT DEFAULT NULL
+)
+RETURNS TABLE (
+    report_date DATE,
+    delivery_status TEXT,
+    delivered_at TIMESTAMPTZ,
+    delivery_attempts INTEGER,
+    telegram_chat_id TEXT,
+    telegram_message_id TEXT
+)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+#variable_conflict use_column
+DECLARE
+    v_report_date DATE := COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1);
+    v_updated daily_junior_it_digests%ROWTYPE;
+BEGIN
+    UPDATE daily_junior_it_digests d
+    SET
+        delivery_status = 'delivered',
+        delivered_at = COALESCE(d.delivered_at, NOW()),
+        delivery_attempts = CASE
+            WHEN d.delivery_status = 'delivered' THEN d.delivery_attempts
+            ELSE d.delivery_attempts + 1
+        END,
+        telegram_chat_id = COALESCE(NULLIF(BTRIM(p_telegram_chat_id), ''), d.telegram_chat_id),
+        telegram_message_id = COALESCE(NULLIF(BTRIM(p_telegram_message_id), ''), d.telegram_message_id),
+        last_delivery_error = NULL,
+        updated_at = NOW()
+    WHERE d.report_date = v_report_date
+    RETURNING * INTO v_updated;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'No daily digest row found for report_date=%', v_report_date;
+    END IF;
+
+    RETURN QUERY SELECT
+        v_updated.report_date,
+        v_updated.delivery_status,
+        v_updated.delivered_at,
+        v_updated.delivery_attempts,
+        v_updated.telegram_chat_id,
+        v_updated.telegram_message_id;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION mark_daily_digest_delivery_failed(
+    p_report_date DATE,
+    p_error TEXT
+)
+RETURNS TABLE (
+    report_date DATE,
+    delivery_status TEXT,
+    delivery_attempts INTEGER,
+    last_delivery_error TEXT
+)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+#variable_conflict use_column
+DECLARE
+    v_report_date DATE := COALESCE(p_report_date, (NOW() AT TIME ZONE 'Europe/Rome')::date - 1);
+    v_updated daily_junior_it_digests%ROWTYPE;
+BEGIN
+    UPDATE daily_junior_it_digests d
+    SET
+        delivery_status = CASE WHEN d.delivery_status = 'delivered' THEN 'delivered' ELSE 'failed' END,
+        delivered_at = CASE WHEN d.delivery_status = 'delivered' THEN d.delivered_at ELSE NULL END,
+        delivery_attempts = CASE
+            WHEN d.delivery_status = 'delivered' THEN d.delivery_attempts
+            ELSE d.delivery_attempts + 1
+        END,
+        last_delivery_error = CASE
+            WHEN d.delivery_status = 'delivered' THEN d.last_delivery_error
+            ELSE COALESCE(NULLIF(BTRIM(p_error), ''), 'unknown_delivery_error')
+        END,
+        updated_at = NOW()
+    WHERE d.report_date = v_report_date
+    RETURNING * INTO v_updated;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'No daily digest row found for report_date=%', v_report_date;
+    END IF;
+
+    RETURN QUERY SELECT
+        v_updated.report_date,
+        v_updated.delivery_status,
+        v_updated.delivery_attempts,
+        v_updated.last_delivery_error;
+END;
+$$;
+
 -- 10. Read-only privileges for Grafana reader.
 GRANT SELECT ON job_listings TO grafana_reader;
 GRANT SELECT ON ingestion_checkpoints TO grafana_reader;
 GRANT SELECT ON ingestion_sources TO grafana_reader;
+GRANT SELECT ON ingestion_source_daily_status TO grafana_reader;
 GRANT SELECT ON tech_dictionary TO grafana_reader;
 GRANT SELECT ON currency_rates TO grafana_reader;
 GRANT SELECT ON job_technologies TO grafana_reader;
+GRANT SELECT ON daily_junior_it_digests TO grafana_reader;
 GRANT SELECT ON v_job_listings_enriched TO grafana_reader;
 GRANT SELECT ON v_job_locations TO grafana_reader;
 GRANT SELECT ON v_job_technologies TO grafana_reader;
 GRANT SELECT ON v_job_listings_table TO grafana_reader;
 GRANT SELECT ON v_source_health TO grafana_reader;
 GRANT SELECT ON v_tech_candidates TO grafana_reader;
+GRANT SELECT ON v_daily_junior_it_digests TO grafana_reader;

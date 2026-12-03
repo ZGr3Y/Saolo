@@ -55,6 +55,13 @@ services:
       N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
       N8N_PERSONALIZATION_ENABLED: "false"
       N8N_HIRING_BANNER_ENABLED: "false"
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+      DIGEST_LLM_BASE_URL: ${DIGEST_LLM_BASE_URL:-}
+      DIGEST_LLM_MODEL: ${DIGEST_LLM_MODEL:-}
+      DIGEST_LLM_API_KEY: ${DIGEST_LLM_API_KEY:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - n8n_data:/home/node/.n8n
     networks:
