@@ -1,0 +1,1744 @@
+{
+  "name": "Public Job Feeds & Closure Checks (60m)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 1
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        0,
+        420
+      ],
+      "id": "b1000001-0001-4000-8000-000000000001",
+      "name": "Schedule Trigger (60m)"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        240
+      ],
+      "id": "b1000001-0001-4000-8000-000000000002",
+      "name": "When clicking Execute workflow"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n    source_key,\n    endpoint_url,\n    COALESCE(etag, '') AS etag,\n    COALESCE(last_modified, '') AS last_modified\nFROM ingestion_sources\nWHERE source_key = 'jobicy'\n  AND enabled IS TRUE;",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        280,
+        -260
+      ],
+      "id": "b1000001-0002-4000-8000-000000000001",
+      "name": "Get Jobicy Config",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.endpoint_url }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "count",
+              "value": "100"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "specifyHeaders": "json",
+        "jsonHeaders": "={{ JSON.stringify(Object.assign({ 'User-Agent': 'TAP-JobMarketAnalytics-Demo/1.0 (Academic/Non-Commercial)', 'Accept': 'application/json' }, $json.etag ? { 'If-None-Match': $json.etag } : {}, $json.last_modified ? { 'If-Modified-Since': $json.last_modified } : {})) }}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "position": [
+        520,
+        -260
+      ],
+      "id": "b1000001-0002-4000-8000-000000000002",
+      "name": "HTTP GET Jobicy Page 1"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "b2000002-0001-4000-8000-000000000001",
+              "leftValue": "={{ Number($json.statusCode) === 304 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        760,
+        -260
+      ],
+      "id": "b1000001-0002-4000-8000-000000000003",
+      "name": "If Jobicy 304"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT record_ingestion_source_304('jobicy', $1, $2);",
+        "options": {
+          "queryReplacement": "={{ [ String($json.headers?.etag ?? ''), String($json.headers?.['last-modified'] ?? '') ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        1020,
+        -400
+      ],
+      "id": "b1000001-0002-4000-8000-000000000004",
+      "name": "Record Jobicy 304",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "b2000002-0002-4000-8000-000000000001",
+              "leftValue": "={{ Number($json.statusCode) === 200 && Array.isArray($json.body?.jobs) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1020,
+        -220
+      ],
+      "id": "b1000001-0002-4000-8000-000000000005",
+      "name": "If Jobicy Page 1 Valid"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "b2000002-0003-4000-8000-000000000001",
+              "leftValue": "={{ Boolean($json.body?.hasMore) && String($json.body?.nextCursor ?? '').length > 0 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1260,
+        -280
+      ],
+      "id": "b1000001-0002-4000-8000-000000000006",
+      "name": "If Jobicy Has Page 2"
+    },
+    {
+      "parameters": {
+        "url": "={{ $('Get Jobicy Config').first().json.endpoint_url }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "count",
+              "value": "100"
+            },
+            {
+              "name": "cursor",
+              "value": "={{ $json.body.nextCursor }}"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "TAP-JobMarketAnalytics-Demo/1.0 (Academic/Non-Commercial)"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput",
+      "position": [
+        1500,
+        -360
+      ],
+      "id": "b1000001-0002-4000-8000-000000000007",
+      "name": "HTTP GET Jobicy Page 2"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "c4000002-0001-4000-8000-000000000001",
+              "name": "items",
+              "value": "={{ [ ...($('HTTP GET Jobicy Page 1').first().json.body?.jobs ?? []), ...(Number($json.statusCode) === 200 && Array.isArray($json.body?.jobs) ? $json.body.jobs : []) ] }}",
+              "type": "array"
+            },
+            {
+              "id": "c4000002-0001-4000-8000-000000000002",
+              "name": "all_pages_ok",
+              "value": "={{ Number($json.statusCode) === 200 && Array.isArray($json.body?.jobs) }}",
+              "type": "boolean"
+            },
+            {
+              "id": "c4000002-0001-4000-8000-000000000003",
+              "name": "etag",
+              "value": "={{ String($('HTTP GET Jobicy Page 1').first().json.headers?.etag ?? '') }}",
+              "type": "string"
+            },
+            {
+              "id": "c4000002-0001-4000-8000-000000000004",
+              "name": "last_modified",
+              "value": "={{ String($('HTTP GET Jobicy Page 1').first().json.headers?.['last-modified'] ?? '') }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        1740,
+        -360
+      ],
+      "id": "b1000001-0002-4000-8000-000000000008",
+      "name": "Prepare Jobicy 2-Page Batch"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "c4000002-0002-4000-8000-000000000001",
+              "name": "items",
+              "value": "={{ $('HTTP GET Jobicy Page 1').first().json.body?.jobs ?? [] }}",
+              "type": "array"
+            },
+            {
+              "id": "c4000002-0002-4000-8000-000000000002",
+              "name": "all_pages_ok",
+              "value": "={{ true }}",
+              "type": "boolean"
+            },
+            {
+              "id": "c4000002-0002-4000-8000-000000000003",
+              "name": "etag",
+              "value": "={{ String($('HTTP GET Jobicy Page 1').first().json.headers?.etag ?? '') }}",
+              "type": "string"
+            },
+            {
+              "id": "c4000002-0002-4000-8000-000000000004",
+              "name": "last_modified",
+              "value": "={{ String($('HTTP GET Jobicy Page 1').first().json.headers?.['last-modified'] ?? '') }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        1740,
+        -200
+      ],
+      "id": "b1000001-0002-4000-8000-000000000009",
+      "name": "Prepare Jobicy 1-Page Batch"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH normalized AS (\n    SELECT COALESCE(\n        jsonb_agg(\n            jsonb_build_object(\n                'source', 'jobicy',\n                'source_board', '',\n                'source_id', BTRIM(COALESCE(item->>'id', '')),\n                'title', BTRIM(COALESCE(item->>'jobTitle', '')),\n                'company', BTRIM(COALESCE(item->>'companyName', '')),\n                'location', COALESCE(\n                    NULLIF(\n                        regexp_replace(\n                            BTRIM(COALESCE(item->>'jobGeo', '')),\n                            '\\s*,\\s*',\n                            '; ',\n                            'g'\n                        ),\n                        ''\n                    ),\n                    'Worldwide'\n                ),\n                'description', COALESCE(NULLIF(item->>'jobDescription', ''), NULLIF(item->>'jobExcerpt', ''), ''),\n                'url', BTRIM(COALESCE(item->>'url', '')),\n                'removed', FALSE,\n                'source_updated_at', parse_timestamptz_in_tz(item->>'pubDate', 'UTC'),\n                'published_at', parse_timestamptz_in_tz(item->>'pubDate', 'UTC'),\n                'expires_at', NULL,\n                'raw_seniority', NULLIF(BTRIM(COALESCE(item->>'jobLevel', '')), ''),\n                'work_mode', 'Remote',\n                'salary_min', item->'salaryMin',\n                'salary_max', item->'salaryMax',\n                'salary_currency', item->>'salaryCurrency',\n                'salary_period', item->>'salaryPeriod'\n            )\n        ),\n        '[]'::jsonb\n    ) AS payload\n    FROM jsonb_array_elements($1::jsonb) AS item\n    WHERE BTRIM(COALESCE(item->>'id', '')) <> ''\n),\nupserted AS (\n    SELECT * FROM upsert_job_listings_batch((SELECT payload FROM normalized))\n),\nrecorded AS (\n    SELECT CASE\n        WHEN $2::boolean THEN record_ingestion_source_success(\n            'jobicy',\n            (SELECT processed_count FROM upserted),\n            $3,\n            $4\n        )\n        ELSE record_ingestion_source_error(\n            'jobicy',\n            'Jobicy cursor page 2 fetch failed after page 1'\n        )\n    END\n)\nSELECT u.* FROM upserted u, recorded;",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json.items ?? []), Boolean($json.all_pages_ok), String($json.etag ?? ''), String($json.last_modified ?? '') ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "onError": "continueErrorOutput",
+      "position": [
+        2000,
+        -280
+      ],
+      "id": "b1000001-0002-4000-8000-000000000010",
+      "name": "Batch Upsert Jobicy",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT record_ingestion_source_error('jobicy', $1);",
+        "options": {
+          "queryReplacement": "={{ [ String($json.error?.message ?? $json.message ?? ('Jobicy HTTP ' + ($json.statusCode ?? 'error'))) ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        1260,
+        -80
+      ],
+      "id": "b1000001-0002-4000-8000-000000000011",
+      "name": "Record Jobicy Error",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n    source_key,\n    endpoint_url,\n    COALESCE(etag, '') AS etag,\n    COALESCE(last_modified, '') AS last_modified\nFROM ingestion_sources\nWHERE source_key = 'himalayas'\n  AND enabled IS TRUE;",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        280,
+        160
+      ],
+      "id": "b1000001-0003-4000-8000-000000000001",
+      "name": "Get Himalayas Config",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.endpoint_url }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "limit",
+              "value": "20"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "specifyHeaders": "json",
+        "jsonHeaders": "={{ JSON.stringify(Object.assign({ 'User-Agent': 'TAP-JobMarketAnalytics-Demo/1.0 (Academic/Non-Commercial)', 'Accept': 'application/json' }, $json.etag ? { 'If-None-Match': $json.etag } : {}, $json.last_modified ? { 'If-Modified-Since': $json.last_modified } : {})) }}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "position": [
+        520,
+        160
+      ],
+      "id": "b1000001-0003-4000-8000-000000000002",
+      "name": "HTTP GET Himalayas Page 1"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "b2000003-0001-4000-8000-000000000001",
+              "leftValue": "={{ Number($json.statusCode) === 304 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        760,
+        160
+      ],
+      "id": "b1000001-0003-4000-8000-000000000003",
+      "name": "If Himalayas 304"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT record_ingestion_source_304('himalayas', $1, $2);",
+        "options": {
+          "queryReplacement": "={{ [ String($json.headers?.etag ?? ''), String($json.headers?.['last-modified'] ?? '') ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        1020,
+        40
+      ],
+      "id": "b1000001-0003-4000-8000-000000000004",
+      "name": "Record Himalayas 304",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "b2000003-0002-4000-8000-000000000001",
+              "leftValue": "={{ Number($json.statusCode) === 200 && Array.isArray($json.body?.jobs) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1020,
+        200
+      ],
+      "id": "b1000001-0003-4000-8000-000000000005",
+      "name": "If Himalayas Page 1 Valid"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "b2000003-0003-4000-8000-000000000001",
+              "leftValue": "={{ String($json.body?.nextCursor ?? '').length > 0 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1260,
+        140
+      ],
+      "id": "b1000001-0003-4000-8000-000000000006",
+      "name": "If Himalayas Has Page 2"
+    },
+    {
+      "parameters": {
+        "url": "={{ $('Get Himalayas Config').first().json.endpoint_url }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "limit",
+              "value": "20"
+            },
+            {
+              "name": "cursor",
+              "value": "={{ $json.body.nextCursor }}"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "TAP-JobMarketAnalytics-Demo/1.0 (Academic/Non-Commercial)"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput",
+      "position": [
+        1500,
+        80
+      ],
+      "id": "b1000001-0003-4000-8000-000000000007",
+      "name": "HTTP GET Himalayas Page 2"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "b2000003-0004-4000-8000-000000000001",
+              "leftValue": "={{ Number($json.statusCode) === 200 && Array.isArray($json.body?.jobs) && String($json.body?.nextCursor ?? '').length > 0 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1740,
+        80
+      ],
+      "id": "b1000001-0003-4000-8000-000000000008",
+      "name": "If Himalayas Has Page 3"
+    },
+    {
+      "parameters": {
+        "url": "={{ $('Get Himalayas Config').first().json.endpoint_url }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "limit",
+              "value": "20"
+            },
+            {
+              "name": "cursor",
+              "value": "={{ $json.body.nextCursor }}"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "TAP-JobMarketAnalytics-Demo/1.0 (Academic/Non-Commercial)"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput",
+      "position": [
+        1980,
+        20
+      ],
+      "id": "b1000001-0003-4000-8000-000000000009",
+      "name": "HTTP GET Himalayas Page 3"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "c4000003-0001-4000-8000-000000000001",
+              "name": "items",
+              "value": "={{ [ ...($('HTTP GET Himalayas Page 1').first().json.body?.jobs ?? []), ...(Number($('HTTP GET Himalayas Page 2').first().json.statusCode) === 200 && Array.isArray($('HTTP GET Himalayas Page 2').first().json.body?.jobs) ? $('HTTP GET Himalayas Page 2').first().json.body.jobs : []), ...(Number($json.statusCode) === 200 && Array.isArray($json.body?.jobs) ? $json.body.jobs : []) ] }}",
+              "type": "array"
+            },
+            {
+              "id": "c4000003-0001-4000-8000-000000000002",
+              "name": "all_pages_ok",
+              "value": "={{ Number($('HTTP GET Himalayas Page 2').first().json.statusCode) === 200 && Array.isArray($('HTTP GET Himalayas Page 2').first().json.body?.jobs) && Number($json.statusCode) === 200 && Array.isArray($json.body?.jobs) }}",
+              "type": "boolean"
+            },
+            {
+              "id": "c4000003-0001-4000-8000-000000000003",
+              "name": "etag",
+              "value": "={{ String($('HTTP GET Himalayas Page 1').first().json.headers?.etag ?? '') }}",
+              "type": "string"
+            },
+            {
+              "id": "c4000003-0001-4000-8000-000000000004",
+              "name": "last_modified",
+              "value": "={{ String($('HTTP GET Himalayas Page 1').first().json.headers?.['last-modified'] ?? '') }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        2220,
+        20
+      ],
+      "id": "b1000001-0003-4000-8000-000000000010",
+      "name": "Prepare Himalayas 3-Page Batch"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "c4000003-0002-4000-8000-000000000001",
+              "name": "items",
+              "value": "={{ [ ...($('HTTP GET Himalayas Page 1').first().json.body?.jobs ?? []), ...(Number($json.statusCode) === 200 && Array.isArray($json.body?.jobs) ? $json.body.jobs : []) ] }}",
+              "type": "array"
+            },
+            {
+              "id": "c4000003-0002-4000-8000-000000000002",
+              "name": "all_pages_ok",
+              "value": "={{ Number($json.statusCode) === 200 && Array.isArray($json.body?.jobs) }}",
+              "type": "boolean"
+            },
+            {
+              "id": "c4000003-0002-4000-8000-000000000003",
+              "name": "etag",
+              "value": "={{ String($('HTTP GET Himalayas Page 1').first().json.headers?.etag ?? '') }}",
+              "type": "string"
+            },
+            {
+              "id": "c4000003-0002-4000-8000-000000000004",
+              "name": "last_modified",
+              "value": "={{ String($('HTTP GET Himalayas Page 1').first().json.headers?.['last-modified'] ?? '') }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        2220,
+        160
+      ],
+      "id": "b1000001-0003-4000-8000-000000000011",
+      "name": "Prepare Himalayas 2-Page Batch"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "c4000003-0003-4000-8000-000000000001",
+              "name": "items",
+              "value": "={{ $('HTTP GET Himalayas Page 1').first().json.body?.jobs ?? [] }}",
+              "type": "array"
+            },
+            {
+              "id": "c4000003-0003-4000-8000-000000000002",
+              "name": "all_pages_ok",
+              "value": "={{ true }}",
+              "type": "boolean"
+            },
+            {
+              "id": "c4000003-0003-4000-8000-000000000003",
+              "name": "etag",
+              "value": "={{ String($('HTTP GET Himalayas Page 1').first().json.headers?.etag ?? '') }}",
+              "type": "string"
+            },
+            {
+              "id": "c4000003-0003-4000-8000-000000000004",
+              "name": "last_modified",
+              "value": "={{ String($('HTTP GET Himalayas Page 1').first().json.headers?.['last-modified'] ?? '') }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        2220,
+        280
+      ],
+      "id": "b1000001-0003-4000-8000-000000000012",
+      "name": "Prepare Himalayas 1-Page Batch"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH normalized AS (\n    SELECT COALESCE(\n        jsonb_agg(\n            jsonb_build_object(\n                'source', 'himalayas',\n                'source_board', '',\n                'source_id', BTRIM(COALESCE(NULLIF(item->>'guid', ''), NULLIF(item->>'applicationLink', ''), '')),\n                'title', BTRIM(COALESCE(item->>'title', '')),\n                'company', BTRIM(COALESCE(item->>'companyName', '')),\n                'location', COALESCE(\n                    NULLIF(\n                        (\n                            SELECT string_agg(BTRIM(loc), '; ')\n                            FROM jsonb_array_elements_text(\n                                CASE WHEN jsonb_typeof(item->'locationRestrictions') = 'array' THEN item->'locationRestrictions' ELSE '[]'::jsonb END\n                            ) AS loc\n                            WHERE BTRIM(loc) <> ''\n                        ),\n                        ''\n                    ),\n                    'Worldwide'\n                ),\n                'description', COALESCE(NULLIF(item->>'description', ''), NULLIF(item->>'excerpt', ''), ''),\n                'url', BTRIM(COALESCE(NULLIF(item->>'applicationLink', ''), NULLIF(item->>'guid', ''), '')),\n                'removed', FALSE,\n                'source_updated_at', CASE WHEN COALESCE(item->>'pubDate', '') ~ '^\\d+(\\.\\d+)?$' THEN to_timestamp((item->>'pubDate')::double precision) ELSE NULL END,\n                'published_at', CASE WHEN COALESCE(item->>'pubDate', '') ~ '^\\d+(\\.\\d+)?$' THEN to_timestamp((item->>'pubDate')::double precision) ELSE NULL END,\n                'expires_at', CASE WHEN COALESCE(item->>'expiryDate', '') ~ '^\\d+(\\.\\d+)?$' THEN to_timestamp((item->>'expiryDate')::double precision) ELSE NULL END,\n                'raw_seniority', (\n                    SELECT NULLIF(string_agg(BTRIM(s), ', '), '')\n                    FROM jsonb_array_elements_text(\n                        CASE WHEN jsonb_typeof(item->'seniority') = 'array' THEN item->'seniority' ELSE '[]'::jsonb END\n                    ) AS s\n                    WHERE BTRIM(s) <> ''\n                ),\n                'work_mode', 'Remote',\n                'salary_min', item->'minSalary',\n                'salary_max', item->'maxSalary',\n                'salary_currency', item->>'currency',\n                'salary_period', item->>'salaryPeriod'\n            )\n        ),\n        '[]'::jsonb\n    ) AS payload\n    FROM jsonb_array_elements($1::jsonb) AS item\n    WHERE BTRIM(COALESCE(NULLIF(item->>'guid', ''), NULLIF(item->>'applicationLink', ''), '')) <> ''\n      AND CASE\n          WHEN COALESCE(item->>'expiryDate', '') ~ '^\\d+(\\.\\d+)?$' THEN to_timestamp((item->>'expiryDate')::double precision) > NOW()\n          ELSE TRUE\n      END\n),\nupserted AS (\n    SELECT * FROM upsert_job_listings_batch((SELECT payload FROM normalized))\n),\nrecorded AS (\n    SELECT CASE\n        WHEN $2::boolean THEN record_ingestion_source_success(\n            'himalayas',\n            (SELECT processed_count FROM upserted),\n            $3,\n            $4\n        )\n        ELSE record_ingestion_source_error(\n            'himalayas',\n            'Himalayas cursor pagination fetch failed after page 1'\n        )\n    END\n)\nSELECT u.* FROM upserted u, recorded;",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json.items ?? []), Boolean($json.all_pages_ok), String($json.etag ?? ''), String($json.last_modified ?? '') ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "onError": "continueErrorOutput",
+      "position": [
+        2480,
+        140
+      ],
+      "id": "b1000001-0003-4000-8000-000000000013",
+      "name": "Batch Upsert Himalayas",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT record_ingestion_source_error('himalayas', $1);",
+        "options": {
+          "queryReplacement": "={{ [ String($json.error?.message ?? $json.message ?? ('Himalayas HTTP ' + ($json.statusCode ?? 'error'))) ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        1260,
+        360
+      ],
+      "id": "b1000001-0003-4000-8000-000000000014",
+      "name": "Record Himalayas Error",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n    source_key,\n    endpoint_url,\n    COALESCE(etag, '') AS etag,\n    COALESCE(last_modified, '') AS last_modified\nFROM ingestion_sources\nWHERE source_key = 'arbeitnow'\n  AND enabled IS TRUE;",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        280,
+        560
+      ],
+      "id": "b1000001-0004-4000-8000-000000000001",
+      "name": "Get Arbeitnow Config",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.endpoint_url }}",
+        "sendHeaders": true,
+        "specifyHeaders": "json",
+        "jsonHeaders": "={{ JSON.stringify(Object.assign({ 'User-Agent': 'TAP-JobMarketAnalytics-Demo/1.0 (Academic/Non-Commercial)', 'Accept': 'application/json' }, $json.etag ? { 'If-None-Match': $json.etag } : {}, $json.last_modified ? { 'If-Modified-Since': $json.last_modified } : {})) }}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "position": [
+        520,
+        560
+      ],
+      "id": "b1000001-0004-4000-8000-000000000002",
+      "name": "HTTP GET Arbeitnow Page 1"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "b2000004-0001-4000-8000-000000000001",
+              "leftValue": "={{ Number($json.statusCode) === 304 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        760,
+        560
+      ],
+      "id": "b1000001-0004-4000-8000-000000000003",
+      "name": "If Arbeitnow 304"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT record_ingestion_source_304('arbeitnow', $1, $2);",
+        "options": {
+          "queryReplacement": "={{ [ String($json.headers?.etag ?? ''), String($json.headers?.['last-modified'] ?? '') ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        1020,
+        460
+      ],
+      "id": "b1000001-0004-4000-8000-000000000004",
+      "name": "Record Arbeitnow 304",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "b2000004-0002-4000-8000-000000000001",
+              "leftValue": "={{ Number($json.statusCode) === 200 && Array.isArray($json.body?.data) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1020,
+        620
+      ],
+      "id": "b1000001-0004-4000-8000-000000000005",
+      "name": "If Arbeitnow Valid"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH normalized AS (\n    SELECT COALESCE(\n        jsonb_agg(\n            jsonb_build_object(\n                'source', 'arbeitnow',\n                'source_board', '',\n                'source_id', BTRIM(COALESCE(item->>'slug', '')),\n                'title', BTRIM(COALESCE(item->>'title', '')),\n                'company', BTRIM(COALESCE(item->>'company_name', '')),\n                'location', BTRIM(COALESCE(item->>'location', '')),\n                'description', COALESCE(item->>'description', ''),\n                'url', BTRIM(COALESCE(item->>'url', '')),\n                'removed', FALSE,\n                'source_updated_at', CASE WHEN COALESCE(item->>'created_at', '') ~ '^\\d+(\\.\\d+)?$' THEN to_timestamp((item->>'created_at')::double precision) ELSE NULL END,\n                'published_at', CASE WHEN COALESCE(item->>'created_at', '') ~ '^\\d+(\\.\\d+)?$' THEN to_timestamp((item->>'created_at')::double precision) ELSE NULL END,\n                'expires_at', NULL,\n                'work_mode', CASE WHEN (item->>'remote') = 'true' THEN 'Remote' ELSE '' END\n            )\n        ),\n        '[]'::jsonb\n    ) AS payload\n    FROM jsonb_array_elements($1::jsonb) AS item\n    WHERE BTRIM(COALESCE(item->>'slug', '')) <> ''\n),\nupserted AS (\n    SELECT * FROM upsert_job_listings_batch((SELECT payload FROM normalized))\n),\nrecorded AS (\n    SELECT record_ingestion_source_success(\n        'arbeitnow',\n        (SELECT processed_count FROM upserted),\n        $2,\n        $3\n    )\n)\nSELECT u.* FROM upserted u, recorded;",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json.body?.data ?? []), String($json.headers?.etag ?? ''), String($json.headers?.['last-modified'] ?? '') ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "onError": "continueErrorOutput",
+      "position": [
+        1280,
+        560
+      ],
+      "id": "b1000001-0004-4000-8000-000000000006",
+      "name": "Batch Upsert Arbeitnow",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT record_ingestion_source_error('arbeitnow', $1);",
+        "options": {
+          "queryReplacement": "={{ [ String($json.error?.message ?? $json.message ?? ('Arbeitnow HTTP ' + ($json.statusCode ?? 'error'))) ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        1280,
+        740
+      ],
+      "id": "b1000001-0004-4000-8000-000000000007",
+      "name": "Record Arbeitnow Error",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM sweep_expired_job_listings();",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        280,
+        880
+      ],
+      "id": "b1000001-0005-4000-8000-000000000001",
+      "name": "Sweep Expired Listings",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT source, source_id, url\nFROM select_stale_paginated_urls(15, INTERVAL '24 hours');",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        280,
+        1060
+      ],
+      "id": "b1000001-0006-4000-8000-000000000001",
+      "name": "Select Stale Paginated URLs",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "HEAD",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "TAP-JobMarketAnalytics-Demo/1.0 (Academic/Non-Commercial)"
+            },
+            {
+              "name": "Accept",
+              "value": "*/*"
+            }
+          ]
+        },
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 5,
+              "batchInterval": 500
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "text"
+            }
+          },
+          "timeout": 10000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "onError": "continueErrorOutput",
+      "position": [
+        520,
+        1060
+      ],
+      "id": "b1000001-0006-4000-8000-000000000002",
+      "name": "HTTP HEAD Closure Check"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "c4000006-0001-4000-8000-000000000001",
+              "name": "source",
+              "value": "={{ $('Select Stale Paginated URLs').item.json.source }}",
+              "type": "string"
+            },
+            {
+              "id": "c4000006-0001-4000-8000-000000000002",
+              "name": "source_id",
+              "value": "={{ $('Select Stale Paginated URLs').item.json.source_id }}",
+              "type": "string"
+            },
+            {
+              "id": "c4000006-0001-4000-8000-000000000003",
+              "name": "status_code",
+              "value": "={{ Number($json.statusCode ?? 0) }}",
+              "type": "number"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        760,
+        1060
+      ],
+      "id": "b1000001-0006-4000-8000-000000000003",
+      "name": "Normalize HEAD Result"
+    },
+    {
+      "parameters": {
+        "aggregate": "aggregateAllItemData",
+        "destinationFieldName": "items",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.aggregate",
+      "typeVersion": 1,
+      "position": [
+        1000,
+        1060
+      ],
+      "id": "b1000001-0006-4000-8000-000000000004",
+      "name": "Aggregate HEAD Results"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM apply_head_check_results_batch($1::jsonb);",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json.items ?? []) ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        1240,
+        1060
+      ],
+      "id": "b1000001-0006-4000-8000-000000000005",
+      "name": "Apply HEAD Check Results",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "When clicking Execute workflow": {
+      "main": [
+        [
+          {
+            "node": "Get Jobicy Config",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Get Himalayas Config",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Get Arbeitnow Config",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Sweep Expired Listings",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Select Stale Paginated URLs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule Trigger (60m)": {
+      "main": [
+        [
+          {
+            "node": "Get Jobicy Config",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Get Himalayas Config",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Get Arbeitnow Config",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Sweep Expired Listings",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Select Stale Paginated URLs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Jobicy Config": {
+      "main": [
+        [
+          {
+            "node": "HTTP GET Jobicy Page 1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP GET Jobicy Page 1": {
+      "main": [
+        [
+          {
+            "node": "If Jobicy 304",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Jobicy Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Jobicy 304": {
+      "main": [
+        [
+          {
+            "node": "Record Jobicy 304",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "If Jobicy Page 1 Valid",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Jobicy Page 1 Valid": {
+      "main": [
+        [
+          {
+            "node": "If Jobicy Has Page 2",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Jobicy Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Jobicy Has Page 2": {
+      "main": [
+        [
+          {
+            "node": "HTTP GET Jobicy Page 2",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare Jobicy 1-Page Batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP GET Jobicy Page 2": {
+      "main": [
+        [
+          {
+            "node": "Prepare Jobicy 2-Page Batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Jobicy 2-Page Batch": {
+      "main": [
+        [
+          {
+            "node": "Batch Upsert Jobicy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Jobicy 1-Page Batch": {
+      "main": [
+        [
+          {
+            "node": "Batch Upsert Jobicy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Batch Upsert Jobicy": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Record Jobicy Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Himalayas Config": {
+      "main": [
+        [
+          {
+            "node": "HTTP GET Himalayas Page 1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP GET Himalayas Page 1": {
+      "main": [
+        [
+          {
+            "node": "If Himalayas 304",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Himalayas Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Himalayas 304": {
+      "main": [
+        [
+          {
+            "node": "Record Himalayas 304",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "If Himalayas Page 1 Valid",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Himalayas Page 1 Valid": {
+      "main": [
+        [
+          {
+            "node": "If Himalayas Has Page 2",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Himalayas Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Himalayas Has Page 2": {
+      "main": [
+        [
+          {
+            "node": "HTTP GET Himalayas Page 2",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare Himalayas 1-Page Batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP GET Himalayas Page 2": {
+      "main": [
+        [
+          {
+            "node": "If Himalayas Has Page 3",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Himalayas Has Page 3": {
+      "main": [
+        [
+          {
+            "node": "HTTP GET Himalayas Page 3",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare Himalayas 2-Page Batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP GET Himalayas Page 3": {
+      "main": [
+        [
+          {
+            "node": "Prepare Himalayas 3-Page Batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Himalayas 3-Page Batch": {
+      "main": [
+        [
+          {
+            "node": "Batch Upsert Himalayas",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Himalayas 2-Page Batch": {
+      "main": [
+        [
+          {
+            "node": "Batch Upsert Himalayas",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Himalayas 1-Page Batch": {
+      "main": [
+        [
+          {
+            "node": "Batch Upsert Himalayas",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Batch Upsert Himalayas": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Record Himalayas Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Arbeitnow Config": {
+      "main": [
+        [
+          {
+            "node": "HTTP GET Arbeitnow Page 1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP GET Arbeitnow Page 1": {
+      "main": [
+        [
+          {
+            "node": "If Arbeitnow 304",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Arbeitnow Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Arbeitnow 304": {
+      "main": [
+        [
+          {
+            "node": "Record Arbeitnow 304",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "If Arbeitnow Valid",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Arbeitnow Valid": {
+      "main": [
+        [
+          {
+            "node": "Batch Upsert Arbeitnow",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Arbeitnow Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Batch Upsert Arbeitnow": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Record Arbeitnow Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Select Stale Paginated URLs": {
+      "main": [
+        [
+          {
+            "node": "HTTP HEAD Closure Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP HEAD Closure Check": {
+      "main": [
+        [
+          {
+            "node": "Normalize HEAD Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize HEAD Result": {
+      "main": [
+        [
+          {
+            "node": "Aggregate HEAD Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Aggregate HEAD Results": {
+      "main": [
+        [
+          {
+            "node": "Apply HEAD Check Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "timezone": "Europe/Rome",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": true,
+    "saveExecutionProgress": false
+  },
+  "active": true,
+  "id": "PubFeeds60m00001",
+  "tags": []
+}

@@ -15,7 +15,7 @@
       }
     ]
   },
-  "description": "Demo Job Market Analytics: acquisizione da Greenhouse (GitLab) e JobStream (Arbetsformedlingen, EN). Le statistiche si riferiscono esclusivamente alle fonti acquisite e first_seen indica la prima acquisizione nel database.",
+  "description": "Job Market Analytics demo: multi-source ingestion from Greenhouse, Lever, JobStream (Arbetsförmedlingen, EN), Jobicy, Himalayas and Arbeitnow (EU). Statistics refer only to the configured sources; first_seen is the first ingestion into the local database.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -28,7 +28,7 @@
         "uid": "eg5o2qjmpr18ge"
       },
       "gridPos": {
-        "h": 3,
+        "h": 4,
         "w": 24,
         "x": 0,
         "y": 0
@@ -40,11 +40,11 @@
           "showLineNumbers": false,
           "showMiniMap": false
         },
-        "content": "### Job Market Analytics (Demo)\n- **Perimetro dei dati**: le metriche riflettono esclusivamente le fonti configurate (**Greenhouse GitLab** snapshot + **JobStream Arbetsförmedlingen `en`** incrementale), **non l'intero mercato del lavoro**.\n- **Significato di `first_seen`**: data/ora della **prima acquisizione** nel database (preservata nelle riesecuzioni idempotenti), non necessariamente la pubblicazione originale dell'annuncio.\n- **Seniority & Tecnologie**: seniority classificata in modo trasparente dal **solo titolo** (distinguendo i casi espliciti da `Non classificabile`); tecnologie rilevate tramite `tech_dictionary` su HTML decodificato/ripulito con delimitatori appropriati (**al massimo 1 conteggio per tecnologia per annuncio**).",
+        "content": "### Job Market Analytics (Demo)\n- **Data scope and attribution**: metrics reflect only the configured sources (**Greenhouse**, **Lever**, **JobStream (Arbetsförmedlingen `en`)**, **Jobicy**, **Himalayas** and **Arbeitnow EU**), **not the whole job market**. Every row of the listings table shows the explicit source attribution and a direct link to the original posting/application.\n- **`published_at` vs `first_seen`**: `published_at` is the original publication date declared by the source (when provided); `first_seen` is the **first ingestion** into the local database (preserved across idempotent re-runs).\n- **Removal history & seniority**: closed/expired listings are kept (`removed = true`, `removed_at`), never deleted; seniority uses a transparent deterministic cascade (`api_native` → `title_rule` → `years_regex` → `Not specified`) and technologies are detected on cleaned text (**at most 1 per technology per listing**).\n- **Salaries**: amounts from structured source fields (`api_native`: Jobicy, Himalayas, Lever) or, failing that, explicit amounts in the text (`text_regex`, excluding funding, bonus, equity and benefits); normalized to **EUR/year** with static, indicative exchange rates (`currency_rates`). Medians use the range midpoint, only for groups with at least 5 listings.\n- **`Role Domain` & daily junior IT digest parity**: `classify_job_role_domain()` classifies each listing as `IT` or `Non-IT` from `title` (plus IT `department` fallback for generic titles, never from description technology mentions). Filtering to `Seniority = Junior / Entry`, `Role Domain = IT`, `Status = All (active + removed)`, and a single `Europe/Rome` calendar day matches `get_daily_junior_it_cohort_summary()` and `get_daily_junior_it_tech_counts()` identically (zero-tech eligible listings stay in the cohort denominator).",
         "mode": "markdown"
       },
       "pluginVersion": "13.3.2",
-      "title": "Ambito e Metodologia",
+      "title": "Scope & Methodology",
       "type": "text"
     },
     {
@@ -52,7 +52,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "eg5o2qjmpr18ge"
       },
-      "description": "Conteggio degli annunci univoci (chiave primaria source + source_id) coerenti con i filtri selezionati.",
+      "description": "Unique listings (primary key source + source_id) matching the selected filters.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -77,7 +77,7 @@
         "h": 4,
         "w": 6,
         "x": 0,
-        "y": 3
+        "y": 4
       },
       "id": 1,
       "options": {
@@ -107,11 +107,11 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Annunci unici\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen);",
+          "rawSql": "SELECT COUNT(*) AS \"Unique listings\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND role_domain IN (${role_domain:sqlstring})\n  AND salary_band IN (${salary_band:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen);",
           "refId": "A"
         }
       ],
-      "title": "Annunci unici acquisiti",
+      "title": "Unique listings ingested",
       "type": "stat"
     },
     {
@@ -119,7 +119,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "eg5o2qjmpr18ge"
       },
-      "description": "Annunci con first_seen nella giornata odierna (Europe/Rome). Le acquisizioni ripetute non incrementano questo valore.",
+      "description": "Listings first seen today (Europe/Rome). Repeated ingestion of the same listing does not increase this value.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -144,7 +144,7 @@
         "h": 4,
         "w": 6,
         "x": 6,
-        "y": 3
+        "y": 4
       },
       "id": 2,
       "options": {
@@ -174,11 +174,11 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Nuovi oggi\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND (first_seen AT TIME ZONE 'Europe/Rome')::date = (NOW() AT TIME ZONE 'Europe/Rome')::date;",
+          "rawSql": "SELECT COUNT(*) AS \"New today\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND role_domain IN (${role_domain:sqlstring})\n  AND salary_band IN (${salary_band:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND (first_seen AT TIME ZONE 'Europe/Rome')::date = (NOW() AT TIME ZONE 'Europe/Rome')::date;",
           "refId": "A"
         }
       ],
-      "title": "Nuovi annunci acquisiti oggi",
+      "title": "New listings today",
       "type": "stat"
     },
     {
@@ -186,7 +186,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "eg5o2qjmpr18ge"
       },
-      "description": "Annunci classificati esplicitamente come Junior / Entry dai criteri sul titolo.",
+      "description": "Listings classified as Junior / Entry by the deterministic seniority cascade.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -211,7 +211,7 @@
         "h": 4,
         "w": 6,
         "x": 12,
-        "y": 3
+        "y": 4
       },
       "id": 3,
       "options": {
@@ -241,11 +241,11 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Junior / Entry\"\nFROM v_job_listings_enriched\nWHERE seniority = 'Junior / Entry'\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen);",
+          "rawSql": "SELECT COUNT(*) AS \"Junior / Entry\"\nFROM v_job_listings_enriched\nWHERE seniority = 'Junior / Entry'\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND role_domain IN (${role_domain:sqlstring})\n  AND salary_band IN (${salary_band:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen);",
           "refId": "A"
         }
       ],
-      "title": "Posizioni Junior / Entry",
+      "title": "Junior / Entry positions",
       "type": "stat"
     },
     {
@@ -253,7 +253,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "eg5o2qjmpr18ge"
       },
-      "description": "Annunci marcati come rimossi (snapshot Greenhouse o eventi removed=true su JobStream) nel periodo selezionato.",
+      "description": "Listings marked as removed (missing from an ATS snapshot, JobStream removal events, expiry sweep or HEAD 404/410) in the selected period.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -278,7 +278,7 @@
         "h": 4,
         "w": 6,
         "x": 18,
-        "y": 3
+        "y": 4
       },
       "id": 4,
       "options": {
@@ -308,11 +308,11 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT COUNT(*) AS \"Rimossi\"\nFROM v_job_listings_enriched\nWHERE removed IS TRUE\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND $__timeFilter(first_seen);",
+          "rawSql": "SELECT COUNT(*) AS \"Removed\"\nFROM v_job_listings_enriched\nWHERE removed IS TRUE\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND role_domain IN (${role_domain:sqlstring})\n  AND salary_band IN (${salary_band:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND $__timeFilter(first_seen);",
           "refId": "A"
         }
       ],
-      "title": "Annunci rimossi rilevati",
+      "title": "Removed listings detected",
       "type": "stat"
     },
     {
@@ -320,7 +320,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "eg5o2qjmpr18ge"
       },
-      "description": "Ripartizione percentuale e assoluta per sorgente.",
+      "description": "Share and count of listings per source.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -341,7 +341,7 @@
         "h": 8,
         "w": 6,
         "x": 0,
-        "y": 7
+        "y": 8
       },
       "id": 5,
       "options": {
@@ -381,11 +381,11 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT source AS \"Fonte\", COUNT(*) AS \"Annunci\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY source\nORDER BY \"Annunci\" DESC;",
+          "rawSql": "SELECT source AS \"Source\", COUNT(*) AS \"Listings\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND role_domain IN (${role_domain:sqlstring})\n  AND salary_band IN (${salary_band:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY source\nORDER BY \"Listings\" DESC;",
           "refId": "A"
         }
       ],
-      "title": "Distribuzione degli annunci per fonte",
+      "title": "Listings by source",
       "type": "piechart"
     },
     {
@@ -393,7 +393,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "eg5o2qjmpr18ge"
       },
-      "description": "Classificazione trasparente basata esclusivamente su parole chiave esplicite nel titolo.",
+      "description": "Transparent classification: native source level, multilingual title rules, then minimum years of experience.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -414,7 +414,7 @@
         "h": 8,
         "w": 6,
         "x": 6,
-        "y": 7
+        "y": 8
       },
       "id": 6,
       "options": {
@@ -453,11 +453,11 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT seniority AS \"Seniority\", COUNT(*) AS \"Annunci\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY seniority\nORDER BY \"Annunci\" DESC;",
+          "rawSql": "SELECT seniority AS \"Seniority\", COUNT(*) AS \"Listings\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND role_domain IN (${role_domain:sqlstring})\n  AND salary_band IN (${salary_band:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY seniority\nORDER BY \"Listings\" DESC;",
           "refId": "A"
         }
       ],
-      "title": "Distribuzione per Seniority (da titolo)",
+      "title": "Listings by seniority",
       "type": "piechart"
     },
     {
@@ -465,7 +465,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "eg5o2qjmpr18ge"
       },
-      "description": "Nuovi annunci unici raggruppati per giorno di prima acquisizione (first_seen in Europe/Rome).",
+      "description": "New unique listings grouped by first ingestion day (first_seen in Europe/Rome).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -475,7 +475,7 @@
             "axisBorderShow": false,
             "axisCenteredZero": false,
             "axisColorMode": "text",
-            "axisLabel": "Nuovi annunci",
+            "axisLabel": "New listings",
             "axisPlacement": "auto",
             "barAlignment": 0,
             "barWidthFactor": 0.6,
@@ -522,7 +522,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 7
+        "y": 8
       },
       "id": 7,
       "options": {
@@ -550,11 +550,11 @@
           "editorMode": "code",
           "format": "time_series",
           "rawQuery": true,
-          "rawSql": "SELECT\n  date_trunc('day', first_seen AT TIME ZONE 'Europe/Rome') AT TIME ZONE 'Europe/Rome' AS time,\n  source AS metric,\n  COUNT(*) AS value\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY 1, 2\nORDER BY 1, 2;",
+          "rawSql": "SELECT\n  date_trunc('day', first_seen AT TIME ZONE 'Europe/Rome') AT TIME ZONE 'Europe/Rome' AS time,\n  source AS metric,\n  COUNT(*) AS value\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND role_domain IN (${role_domain:sqlstring})\n  AND salary_band IN (${salary_band:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY 1, 2\nORDER BY 1, 2;",
           "refId": "A"
         }
       ],
-      "title": "Andamento giornaliero dei nuovi annunci (first_seen)",
+      "title": "Daily new listings (first_seen)",
       "type": "timeseries"
     },
     {
@@ -562,7 +562,347 @@
         "type": "grafana-postgresql-datasource",
         "uid": "eg5o2qjmpr18ge"
       },
-      "description": "Raggruppamento per titolo esatto (senza riclassificazioni arbitrarie).",
+      "description": "Where the classification comes from: api_native (structured source field), title_rule (multilingual title rules), years_regex (minimum years required in the description), unclassified.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            }
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "id": 18,
+      "options": {
+        "displayLabels": [
+          "percent"
+        ],
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "values": [
+            "value",
+            "percent"
+          ]
+        },
+        "pieType": "donut",
+        "reduceOptions": {
+          "calcs": [],
+          "fields": "",
+          "values": true
+        },
+        "sort": "desc",
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "single",
+          "sort": "none"
+        }
+      },
+      "pluginVersion": "13.3.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "eg5o2qjmpr18ge"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT seniority_source AS \"Seniority Source\", COUNT(*) AS \"Listings\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND role_domain IN (${role_domain:sqlstring})\n  AND salary_band IN (${salary_band:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY seniority_source\nORDER BY \"Listings\" DESC;",
+          "refId": "A"
+        }
+      ],
+      "title": "Seniority source (deterministic cascade)",
+      "type": "piechart"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "eg5o2qjmpr18ge"
+      },
+      "description": "Remote / Hybrid / Onsite from the native source field or from location/title; kept separate from geography.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            }
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 16
+      },
+      "id": 19,
+      "options": {
+        "displayLabels": [
+          "percent"
+        ],
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "values": [
+            "value",
+            "percent"
+          ]
+        },
+        "pieType": "donut",
+        "reduceOptions": {
+          "calcs": [],
+          "fields": "",
+          "values": true
+        },
+        "sort": "desc",
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "single",
+          "sort": "none"
+        }
+      },
+      "pluginVersion": "13.3.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "eg5o2qjmpr18ge"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT work_mode AS \"Work Mode\", COUNT(*) AS \"Listings\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND role_domain IN (${role_domain:sqlstring})\n  AND salary_band IN (${salary_band:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY work_mode\nORDER BY \"Listings\" DESC;",
+          "refId": "A"
+        }
+      ],
+      "title": "Work mode",
+      "type": "piechart"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "eg5o2qjmpr18ge"
+      },
+      "description": "Closed or removed listings grouped by removal day (removed_at in Europe/Rome) and source. Full history is kept: closed listings are never deleted.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "Removed listings",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "bars",
+            "fillOpacity": 85,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "decimals": 0,
+          "mappings": [],
+          "noValue": "No removed listing in the selected range",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "semi-dark-red",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 24
+      },
+      "id": 16,
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "13.3.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "eg5o2qjmpr18ge"
+          },
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT\n  date_trunc('day', removed_at AT TIME ZONE 'Europe/Rome') AT TIME ZONE 'Europe/Rome' AS time,\n  source AS metric,\n  COUNT(*) AS value\nFROM v_job_listings_enriched\nWHERE removed IS TRUE\n  AND removed_at IS NOT NULL\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND role_domain IN (${role_domain:sqlstring})\n  AND salary_band IN (${salary_band:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND $__timeFilter(removed_at)\nGROUP BY 1, 2\nORDER BY 1, 2;",
+          "refId": "A"
+        }
+      ],
+      "title": "Closed / removed listings over time (removed_at)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "eg5o2qjmpr18ge"
+      },
+      "description": "Daily comparison (Europe/Rome) between the publication date declared by the source (published_at, when available) and the first ingestion into the local database (first_seen).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "Listings",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "pointSize": 6,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "decimals": 0,
+          "mappings": [],
+          "noValue": "No data in the selected range",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 24
+      },
+      "id": 17,
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "13.3.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "eg5o2qjmpr18ge"
+          },
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "WITH filtered AS (\n  SELECT\n    first_seen,\n    published_at\n  FROM v_job_listings_enriched\n  WHERE source IN (${source:sqlstring})\n    AND company IN (${company:sqlstring})\n    AND seniority IN (${seniority:sqlstring})\n    AND seniority_source IN (${seniority_source:sqlstring})\n    AND work_mode IN (${work_mode:sqlstring})\n    AND role_domain IN (${role_domain:sqlstring})\n  AND salary_band IN (${salary_band:sqlstring})\n    AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n    AND (\n      ${status:sqlstring} = 'all'\n      OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n      OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n    )\n)\nSELECT\n  date_trunc('day', first_seen AT TIME ZONE 'Europe/Rome') AT TIME ZONE 'Europe/Rome' AS time,\n  'First ingestion (first_seen)' AS metric,\n  COUNT(*) AS value\nFROM filtered\nWHERE $__timeFilter(first_seen)\nGROUP BY 1\nUNION ALL\nSELECT\n  date_trunc('day', published_at AT TIME ZONE 'Europe/Rome') AT TIME ZONE 'Europe/Rome' AS time,\n  'Original publication (published_at)' AS metric,\n  COUNT(*) AS value\nFROM filtered\nWHERE published_at IS NOT NULL\n  AND $__timeFilter(published_at)\nGROUP BY 1\nORDER BY 1, 2;",
+          "refId": "A"
+        }
+      ],
+      "title": "Original publication (published_at) vs first ingestion (first_seen)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "eg5o2qjmpr18ge"
+      },
+      "description": "Grouped by exact title (no arbitrary re-bucketing).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -598,7 +938,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 15
+        "y": 55
       },
       "id": 8,
       "options": {
@@ -634,11 +974,11 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT title, COUNT(*) AS total\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY title\nORDER BY total DESC, title ASC\nLIMIT 15;",
+          "rawSql": "SELECT title, COUNT(*) AS total\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND role_domain IN (${role_domain:sqlstring})\n  AND salary_band IN (${salary_band:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY title\nORDER BY total DESC, title ASC\nLIMIT 15;",
           "refId": "A"
         }
       ],
-      "title": "Titoli professionali più frequenti (esatti)",
+      "title": "Most frequent job titles (exact)",
       "type": "barchart"
     },
     {
@@ -646,7 +986,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "eg5o2qjmpr18ge"
       },
-      "description": "Titoli esatti classificati esplicitamente come Junior / Entry (criteri sul titolo).",
+      "description": "Exact titles classified as Junior / Entry.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -676,7 +1016,7 @@
             }
           },
           "decimals": 0,
-          "noValue": "Nessuna posizione junior trovata con i filtri correnti"
+          "noValue": "No junior position matches the current filters"
         },
         "overrides": []
       },
@@ -684,7 +1024,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 15
+        "y": 55
       },
       "id": 9,
       "options": {
@@ -720,11 +1060,11 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT title, COUNT(*) AS total\nFROM v_job_listings_enriched\nWHERE seniority = 'Junior / Entry'\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY title\nORDER BY total DESC, title ASC\nLIMIT 15;",
+          "rawSql": "SELECT title, COUNT(*) AS total\nFROM v_job_listings_enriched\nWHERE seniority = 'Junior / Entry'\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND role_domain IN (${role_domain:sqlstring})\n  AND salary_band IN (${salary_band:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY title\nORDER BY total DESC, title ASC\nLIMIT 15;",
           "refId": "A"
         }
       ],
-      "title": "Posizioni junior più frequenti (titolo esatto)",
+      "title": "Most frequent junior titles (exact)",
       "type": "barchart"
     },
     {
@@ -732,7 +1072,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "eg5o2qjmpr18ge"
       },
-      "description": "Prime 15 aziende per numero di annunci acquisiti nelle fonti attive.",
+      "description": "Top 15 companies by number of ingested listings.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -769,7 +1109,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 24
+        "y": 64
       },
       "id": 10,
       "options": {
@@ -805,11 +1145,11 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT company, COUNT(*) AS total\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY company\nORDER BY total DESC, company ASC\nLIMIT 15;",
+          "rawSql": "SELECT company, COUNT(*) AS total\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND role_domain IN (${role_domain:sqlstring})\n  AND salary_band IN (${salary_band:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY company\nORDER BY total DESC, company ASC\nLIMIT 15;",
           "refId": "A"
         }
       ],
-      "title": "Aziende con più annunci",
+      "title": "Top companies by listings",
       "type": "barchart"
     },
     {
@@ -817,7 +1157,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "eg5o2qjmpr18ge"
       },
-      "description": "Distribuzione per Paese/Area normalizzata (splitting multi-località Greenhouse e comuni JobStream in Sweden). Un annuncio multi-paese viene contato una sola volta per Paese.",
+      "description": "Normalized country/area distribution (multi-location listings are split; JobStream municipalities map to Sweden). A multi-country listing counts once per country.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -854,7 +1194,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 24
+        "y": 64
       },
       "id": 11,
       "options": {
@@ -890,11 +1230,11 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT country_or_area, COUNT(DISTINCT (source, source_id)) AS total\nFROM v_job_locations\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY country_or_area\nORDER BY total DESC, country_or_area ASC\nLIMIT 20;",
+          "rawSql": "SELECT country_or_area, COUNT(DISTINCT (source, source_id)) AS total\nFROM v_job_locations\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND role_domain IN (${role_domain:sqlstring})\n  AND salary_band IN (${salary_band:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY country_or_area\nORDER BY total DESC, country_or_area ASC\nLIMIT 20;",
           "refId": "A"
         }
       ],
-      "title": "Distribuzione geografica (Paesi / Aree)",
+      "title": "Geographic distribution (countries / areas)",
       "type": "barchart"
     },
     {
@@ -902,7 +1242,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "eg5o2qjmpr18ge"
       },
-      "description": "Annunci unici che menzionano ciascuna tecnologia da tech_dictionary (max 1 per annuncio, con HTML decodificato e delimitatori espliciti).",
+      "description": "Unique listings mentioning each tech_dictionary technology (at most 1 per listing, on HTML-decoded text with explicit boundaries).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -939,7 +1279,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 33
+        "y": 73
       },
       "id": 12,
       "options": {
@@ -975,11 +1315,11 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT tech_name, COUNT(DISTINCT (source, source_id)) AS total\nFROM v_job_technologies\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY tech_name\nORDER BY total DESC, tech_name ASC\nLIMIT 20;",
+          "rawSql": "SELECT tech_name, COUNT(DISTINCT (source, source_id)) AS total\nFROM v_job_technologies\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND role_domain IN (${role_domain:sqlstring})\n  AND salary_band IN (${salary_band:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY tech_name\nORDER BY total DESC, tech_name ASC\nLIMIT 20;",
           "refId": "A"
         }
       ],
-      "title": "Ranking tecnologie più menzionate (per annuncio)",
+      "title": "Most mentioned technologies (per listing)",
       "type": "barchart"
     },
     {
@@ -987,11 +1327,11 @@
         "type": "grafana-postgresql-datasource",
         "uid": "eg5o2qjmpr18ge"
       },
-      "description": "Tecnologie rilevate negli annunci classificati Junior / Entry. Se gli annunci junior correnti sono ruoli non tecnici (es. HR/Ops), il pannello risulta vuoto.",
+      "description": "Technologies detected in Junior / Entry listings. If the current junior listings are non-technical roles (e.g. HR/Ops), the panel is empty.",
       "fieldConfig": {
         "defaults": {
           "color": {
-            "fixedColor": "amber",
+            "fixedColor": "yellow",
             "mode": "fixed"
           },
           "custom": {
@@ -1017,7 +1357,7 @@
             }
           },
           "decimals": 0,
-          "noValue": "Nessuna tecnologia del dizionario rilevata negli annunci junior filtrati"
+          "noValue": "No dictionary technology detected in the filtered junior listings"
         },
         "overrides": []
       },
@@ -1025,7 +1365,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 33
+        "y": 73
       },
       "id": 13,
       "options": {
@@ -1061,11 +1401,11 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT tech_name, COUNT(DISTINCT (source, source_id)) AS total\nFROM v_job_technologies\nWHERE seniority = 'Junior / Entry'\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY tech_name\nORDER BY total DESC, tech_name ASC\nLIMIT 20;",
+          "rawSql": "SELECT tech_name, COUNT(DISTINCT (source, source_id)) AS total\nFROM v_job_technologies\nWHERE seniority = 'Junior / Entry'\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND role_domain IN (${role_domain:sqlstring})\n  AND salary_band IN (${salary_band:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY tech_name\nORDER BY total DESC, tech_name ASC\nLIMIT 20;",
           "refId": "A"
         }
       ],
-      "title": "Ranking tecnologie negli annunci junior",
+      "title": "Top technologies in junior listings",
       "type": "barchart"
     },
     {
@@ -1073,7 +1413,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "eg5o2qjmpr18ge"
       },
-      "description": "Elenco consultabile e filtrabile degli annunci acquisiti con collegamento diretto alla fonte originale.",
+      "description": "Browsable, filterable list of ingested listings with a direct link to the original posting and source attribution.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -1089,7 +1429,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "Titolo"
+              "options": "Title"
             },
             "properties": [
               {
@@ -1101,7 +1441,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "Azienda"
+              "options": "Company"
             },
             "properties": [
               {
@@ -1113,7 +1453,19 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "Fonte"
+              "options": "Source Attribution"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 210
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Source"
             },
             "properties": [
               {
@@ -1137,7 +1489,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "Tecnologie"
+              "options": "Technologies"
             },
             "properties": [
               {
@@ -1157,7 +1509,7 @@
                 "value": [
                   {
                     "targetBlank": true,
-                    "title": "Apri annuncio originale",
+                    "title": "Open original listing",
                     "url": "${__value.raw}"
                   }
                 ]
@@ -1167,6 +1519,18 @@
                 "value": 240
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Salary (EUR/year)"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 170
+              }
+            ]
           }
         ]
       },
@@ -1174,7 +1538,7 @@
         "h": 11,
         "w": 24,
         "x": 0,
-        "y": 42
+        "y": 82
       },
       "id": 14,
       "options": {
@@ -1205,11 +1569,11 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT\n  title AS \"Titolo\",\n  company AS \"Azienda\",\n  source AS \"Fonte\",\n  seniority AS \"Seniority\",\n  location AS \"Località\",\n  technologies AS \"Tecnologie\",\n  first_seen AS \"First Seen\",\n  removed AS \"Rimosso\",\n  url AS \"Link\"\nFROM v_job_listings_table\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND (\n    '${status}' = 'all'\n    OR ('${status}' = 'active' AND removed IS NOT TRUE)\n    OR ('${status}' = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nORDER BY first_seen DESC, title ASC\nLIMIT 500;",
+          "rawSql": "SELECT\n  title AS \"Title\",\n  company AS \"Company\",\n  source_attribution AS \"Source Attribution\",\n  source AS \"Source\",\n  seniority AS \"Seniority\",\n  seniority_source AS \"Seniority Source\",\n  work_mode AS \"Work Mode\",\n  role_domain AS \"Role Domain\",\n  location AS \"Location\",\n  technologies AS \"Technologies\",\n  salary_eur_year AS \"Salary (EUR/year)\",\n  salary_original AS \"Original salary\",\n  salary_source AS \"Salary Source\",\n  published_at AS \"Published\",\n  first_seen AS \"First Seen\",\n  removed AS \"Removed\",\n  removed_at AS \"Removed at\",\n  url AS \"Link\"\nFROM v_job_listings_table\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND role_domain IN (${role_domain:sqlstring})\n  AND salary_band IN (${salary_band:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nORDER BY first_seen DESC, title ASC\nLIMIT 500;",
           "refId": "A"
         }
       ],
-      "title": "Annunci acquisiti (consultabile con link originali)",
+      "title": "Ingested listings (browsable, with original links)",
       "type": "table"
     },
     {
@@ -1217,7 +1581,7 @@
         "type": "grafana-postgresql-datasource",
         "uid": "eg5o2qjmpr18ge"
       },
-      "description": "Stato persistente dei checkpoint e dell'ultima sincronizzazione per sorgente.",
+      "description": "Observability and health of the configured sources (connector, board, interval, active/removed counts, HTTP 304 cache hits and errors).",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -1225,16 +1589,17 @@
             "cellOptions": {
               "type": "auto"
             },
+            "filterable": true,
             "inspect": false
           }
         },
         "overrides": []
       },
       "gridPos": {
-        "h": 5,
+        "h": 7,
         "w": 24,
         "x": 0,
-        "y": 53
+        "y": 93
       },
       "id": 15,
       "options": {
@@ -1254,11 +1619,520 @@
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT\n  source AS \"Fonte\",\n  last_checkpoint AS \"Ultimo Checkpoint\",\n  last_run_at AS \"Ultima Esecuzione\",\n  last_status AS \"Stato\",\n  last_count AS \"Record Elaborati\",\n  details AS \"Dettagli\"\nFROM ingestion_checkpoints\nORDER BY source;",
+          "rawSql": "SELECT\n  source_key AS \"Source Key\",\n  display_name AS \"Source\",\n  connector AS \"Connector\",\n  board_token AS \"Board\",\n  poll_interval_minutes AS \"Interval (min)\",\n  enabled AS \"Enabled\",\n  last_status AS \"Status\",\n  active_count AS \"Active\",\n  removed_count AS \"Removed\",\n  last_count AS \"Last Batch\",\n  total_runs AS \"Total Runs\",\n  http_304_hits AS \"HTTP 304 Hits\",\n  consecutive_failures AS \"Consecutive Errors\",\n  last_run_at AS \"Last Run\",\n  last_success_at AS \"Last Success\",\n  last_error_at AS \"Last Error\",\n  last_error AS \"Error Detail\"\nFROM v_source_health\nORDER BY enabled DESC, poll_interval_minutes ASC, source_key ASC;",
           "refId": "A"
         }
       ],
-      "title": "Stato Pipeline & Checkpoint Persistenti",
+      "title": "Source Health & Observability",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "eg5o2qjmpr18ge"
+      },
+      "description": "Share of the filtered listings with an explicit salary (structured source fields or an amount in the text).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 0,
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 8,
+        "x": 0,
+        "y": 32
+      },
+      "id": 20,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "percentChangeColorMode": "standard",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showPercentChange": false,
+        "textMode": "auto",
+        "wideLayout": true
+      },
+      "pluginVersion": "13.3.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "eg5o2qjmpr18ge"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT round(100.0 * COUNT(salary_source) / NULLIF(COUNT(*), 0), 1) AS \"Salary coverage\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND role_domain IN (${role_domain:sqlstring})\n  AND salary_band IN (${salary_band:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen);",
+          "refId": "A"
+        }
+      ],
+      "title": "Salary coverage (%)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "eg5o2qjmpr18ge"
+      },
+      "description": "Median of the salary range midpoint, normalized to EUR/year with indicative rates (currency_rates).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 0,
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "unit": "currencyEUR"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 8,
+        "x": 8,
+        "y": 32
+      },
+      "id": 21,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "percentChangeColorMode": "standard",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showPercentChange": false,
+        "textMode": "auto",
+        "wideLayout": true
+      },
+      "pluginVersion": "13.3.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "eg5o2qjmpr18ge"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY salary_mid_eur_year) AS \"Median EUR/year\"\nFROM v_job_listings_enriched\nWHERE salary_mid_eur_year IS NOT NULL\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND role_domain IN (${role_domain:sqlstring})\n  AND salary_band IN (${salary_band:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen);",
+          "refId": "A"
+        }
+      ],
+      "title": "Median salary (EUR/year)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "eg5o2qjmpr18ge"
+      },
+      "description": "api_native = structured source fields (Jobicy, Himalayas, Lever); text_regex = explicit amount in the description.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 0,
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "purple",
+                "value": null
+              }
+            ]
+          },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 8,
+        "x": 16,
+        "y": 32
+      },
+      "id": 22,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "percentChangeColorMode": "standard",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showPercentChange": false,
+        "textMode": "auto",
+        "wideLayout": true
+      },
+      "pluginVersion": "13.3.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "eg5o2qjmpr18ge"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT\n  COUNT(*) FILTER (WHERE salary_source = 'api_native') AS \"From API (structured)\",\n  COUNT(*) FILTER (WHERE salary_source = 'text_regex') AS \"From text (regex)\"\nFROM v_job_listings_enriched\nWHERE source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND role_domain IN (${role_domain:sqlstring})\n  AND salary_band IN (${salary_band:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen);",
+          "refId": "A"
+        }
+      ],
+      "title": "Declared salary source",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "eg5o2qjmpr18ge"
+      },
+      "description": "Median EUR/year per seniority level; the number of listings with a salary is shown in brackets. Groups with fewer than 5 listings are excluded.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "fixedColor": "green",
+            "mode": "fixed"
+          },
+          "custom": {
+            "axisBorderShow": true,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisGridShow": true,
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "fillOpacity": 85,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "lineWidth": 1,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "decimals": 0,
+          "unit": "currencyEUR"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 36
+      },
+      "id": 23,
+      "options": {
+        "barRadius": 0.15,
+        "barWidth": 0.7,
+        "fullHighlight": false,
+        "groupWidth": 0.7,
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": false
+        },
+        "orientation": "horizontal",
+        "showValue": "always",
+        "stacking": "none",
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "single",
+          "sort": "none"
+        },
+        "xField": "Seniority",
+        "xTickLabelRotation": 0,
+        "xTickLabelSpacing": 0
+      },
+      "pluginVersion": "13.3.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "eg5o2qjmpr18ge"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT seniority || ' (n=' || COUNT(*) || ')' AS \"Seniority\", percentile_cont(0.5) WITHIN GROUP (ORDER BY salary_mid_eur_year) AS \"Median EUR/year\"\nFROM v_job_listings_enriched\nWHERE salary_mid_eur_year IS NOT NULL\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND role_domain IN (${role_domain:sqlstring})\n  AND salary_band IN (${salary_band:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY seniority\nHAVING COUNT(*) >= 5\nORDER BY 2 DESC;",
+          "refId": "A"
+        }
+      ],
+      "title": "Median salary by seniority (min 5 listings)",
+      "type": "barchart"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "eg5o2qjmpr18ge"
+      },
+      "description": "Median EUR/year per country/area (a listing counts once per country even with several offices). Groups with fewer than 5 listings are excluded.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "fixedColor": "blue",
+            "mode": "fixed"
+          },
+          "custom": {
+            "axisBorderShow": true,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisGridShow": true,
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "fillOpacity": 85,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "lineWidth": 1,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "decimals": 0,
+          "unit": "currencyEUR"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 36
+      },
+      "id": 24,
+      "options": {
+        "barRadius": 0.15,
+        "barWidth": 0.7,
+        "fullHighlight": false,
+        "groupWidth": 0.7,
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": false
+        },
+        "orientation": "horizontal",
+        "showValue": "always",
+        "stacking": "none",
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "single",
+          "sort": "none"
+        },
+        "xField": "Country / Area",
+        "xTickLabelRotation": 0,
+        "xTickLabelSpacing": 0
+      },
+      "pluginVersion": "13.3.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "eg5o2qjmpr18ge"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "WITH per_listing AS (\n  SELECT DISTINCT source, source_id, country_or_area, salary_mid_eur_year\n  FROM v_job_locations\n  WHERE salary_mid_eur_year IS NOT NULL\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND role_domain IN (${role_domain:sqlstring})\n  AND salary_band IN (${salary_band:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\n)\nSELECT country_or_area || ' (n=' || COUNT(*) || ')' AS \"Country / Area\", percentile_cont(0.5) WITHIN GROUP (ORDER BY salary_mid_eur_year) AS \"Median EUR/year\"\nFROM per_listing\nGROUP BY country_or_area\nHAVING COUNT(*) >= 5\nORDER BY 2 DESC\nLIMIT 15;",
+          "refId": "A"
+        }
+      ],
+      "title": "Median salary by country / area (min 5 listings)",
+      "type": "barchart"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "eg5o2qjmpr18ge"
+      },
+      "description": "Median EUR/year of the listings mentioning each dictionary technology. Groups with fewer than 5 listings are excluded.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "fixedColor": "purple",
+            "mode": "fixed"
+          },
+          "custom": {
+            "axisBorderShow": true,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisGridShow": true,
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "fillOpacity": 85,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "lineWidth": 1,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "decimals": 0,
+          "unit": "currencyEUR"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 12,
+        "x": 0,
+        "y": 45
+      },
+      "id": 25,
+      "options": {
+        "barRadius": 0.15,
+        "barWidth": 0.7,
+        "fullHighlight": false,
+        "groupWidth": 0.7,
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": false
+        },
+        "orientation": "horizontal",
+        "showValue": "always",
+        "stacking": "none",
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "single",
+          "sort": "none"
+        },
+        "xField": "Technology",
+        "xTickLabelRotation": 0,
+        "xTickLabelSpacing": 0
+      },
+      "pluginVersion": "13.3.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "eg5o2qjmpr18ge"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT tech_name || ' (n=' || COUNT(*) || ')' AS \"Technology\", percentile_cont(0.5) WITHIN GROUP (ORDER BY salary_mid_eur_year) AS \"Median EUR/year\"\nFROM v_job_technologies\nWHERE salary_mid_eur_year IS NOT NULL\n  AND source IN (${source:sqlstring})\n  AND company IN (${company:sqlstring})\n  AND seniority IN (${seniority:sqlstring})\n  AND seniority_source IN (${seniority_source:sqlstring})\n  AND work_mode IN (${work_mode:sqlstring})\n  AND role_domain IN (${role_domain:sqlstring})\n  AND salary_band IN (${salary_band:sqlstring})\n  AND (numnode(websearch_to_tsquery('simple', ${search:sqlstring})) = 0 OR search_tsv @@ websearch_to_tsquery('simple', ${search:sqlstring}))\n  AND (\n    ${status:sqlstring} = 'all'\n    OR (${status:sqlstring} = 'active' AND removed IS NOT TRUE)\n    OR (${status:sqlstring} = 'removed' AND removed IS TRUE)\n  )\n  AND $__timeFilter(first_seen)\nGROUP BY tech_name\nHAVING COUNT(*) >= 5\nORDER BY 2 DESC\nLIMIT 20;",
+          "refId": "A"
+        }
+      ],
+      "title": "Median salary by technology (min 5 listings)",
+      "type": "barchart"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "eg5o2qjmpr18ge"
+      },
+      "description": "Terms listed after phrases such as 'experience with', 'knowledge of', 'tech stack' in at least 3 active listings and not matched by tech_dictionary. To promote one: INSERT INTO tech_dictionary (tech_name, category, match_regex) ...; listings are re-tagged automatically. Not filtered.",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "filterable": true,
+            "inspect": false
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 12,
+        "x": 12,
+        "y": 45
+      },
+      "id": 26,
+      "options": {
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        },
+        "showHeader": true
+      },
+      "pluginVersion": "13.3.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "eg5o2qjmpr18ge"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT\n  term AS \"Term\",\n  listing_count AS \"Active listings\",\n  company_count AS \"Companies\",\n  example_title AS \"Example listing\"\nFROM v_tech_candidates\nORDER BY listing_count DESC, company_count DESC, term ASC\nLIMIT 50;",
+          "refId": "A"
+        }
+      ],
+      "title": "Candidate technologies (not yet in the dictionary)",
       "type": "table"
     }
   ],
@@ -1275,6 +2149,25 @@
     "list": [
       {
         "current": {
+          "text": "",
+          "value": ""
+        },
+        "description": "Full-text search on title, company and description (websearch syntax: \"exact phrase\", OR, -exclude). Empty = no filter.",
+        "hide": 0,
+        "label": "Search",
+        "name": "search",
+        "options": [
+          {
+            "selected": true,
+            "text": "",
+            "value": ""
+          }
+        ],
+        "query": "",
+        "type": "textbox"
+      },
+      {
+        "current": {
           "selected": true,
           "text": [
             "All"
@@ -1289,7 +2182,7 @@
         },
         "definition": "SELECT DISTINCT source FROM v_job_listings_enriched ORDER BY source;",
         "includeAll": true,
-        "label": "Fonte",
+        "label": "Source",
         "multi": true,
         "name": "source",
         "options": [],
@@ -1315,7 +2208,7 @@
         },
         "definition": "SELECT DISTINCT company FROM v_job_listings_enriched WHERE source IN (${source:sqlstring}) ORDER BY company;",
         "includeAll": true,
-        "label": "Azienda",
+        "label": "Company",
         "multi": true,
         "name": "company",
         "options": [],
@@ -1354,31 +2247,159 @@
       {
         "current": {
           "selected": true,
-          "text": "Attivi (non rimossi)",
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "eg5o2qjmpr18ge"
+        },
+        "definition": "SELECT DISTINCT seniority_source FROM v_job_listings_enriched ORDER BY seniority_source;",
+        "includeAll": true,
+        "label": "Seniority Source",
+        "multi": true,
+        "name": "seniority_source",
+        "options": [],
+        "query": "SELECT DISTINCT seniority_source FROM v_job_listings_enriched ORDER BY seniority_source;",
+        "refresh": 1,
+        "regex": "",
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "eg5o2qjmpr18ge"
+        },
+        "definition": "SELECT DISTINCT work_mode FROM v_job_listings_enriched ORDER BY work_mode;",
+        "includeAll": true,
+        "label": "Work Mode",
+        "multi": true,
+        "name": "work_mode",
+        "options": [],
+        "query": "SELECT DISTINCT work_mode FROM v_job_listings_enriched ORDER BY work_mode;",
+        "refresh": 1,
+        "regex": "",
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "eg5o2qjmpr18ge"
+        },
+        "definition": "SELECT DISTINCT role_domain FROM v_job_listings_enriched ORDER BY role_domain;",
+        "includeAll": true,
+        "label": "Role Domain",
+        "multi": true,
+        "name": "role_domain",
+        "options": [],
+        "query": "SELECT DISTINCT role_domain FROM v_job_listings_enriched ORDER BY role_domain;",
+        "refresh": 1,
+        "regex": "",
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "description": "Band of the annual salary midpoint normalized to EUR (indicative rates in currency_rates). 'Not disclosed' = no explicit amount in the listing.",
+        "includeAll": true,
+        "label": "Salary Band",
+        "multi": true,
+        "name": "salary_band",
+        "options": [
+          {
+            "selected": false,
+            "text": "Not disclosed",
+            "value": "Not disclosed"
+          },
+          {
+            "selected": false,
+            "text": "< 30k",
+            "value": "< 30k"
+          },
+          {
+            "selected": false,
+            "text": "30k-50k",
+            "value": "30k-50k"
+          },
+          {
+            "selected": false,
+            "text": "50k-80k",
+            "value": "50k-80k"
+          },
+          {
+            "selected": false,
+            "text": "80k-120k",
+            "value": "80k-120k"
+          },
+          {
+            "selected": false,
+            "text": "120k+",
+            "value": "120k+"
+          }
+        ],
+        "query": "Not disclosed,< 30k,30k-50k,50k-80k,80k-120k,120k+",
+        "type": "custom"
+      },
+      {
+        "current": {
+          "selected": true,
+          "text": "Active (not removed)",
           "value": "active"
         },
         "includeAll": false,
-        "label": "Stato",
+        "label": "Status",
         "multi": false,
         "name": "status",
         "options": [
           {
             "selected": true,
-            "text": "Attivi (non rimossi)",
+            "text": "Active (not removed)",
             "value": "active"
           },
           {
             "selected": false,
-            "text": "Tutti (attivi + rimossi)",
+            "text": "All (active + removed)",
             "value": "all"
           },
           {
             "selected": false,
-            "text": "Solo rimossi",
+            "text": "Removed only",
             "value": "removed"
           }
         ],
-        "query": "Attivi (non rimossi) : active,Tutti (attivi + rimossi) : all,Solo rimossi : removed",
+        "query": "Active (not removed) : active,All (active + removed) : all,Removed only : removed",
         "type": "custom"
       }
     ]

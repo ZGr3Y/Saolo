@@ -1,9 +1,21 @@
+x-hardening: &hardening
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  pids_limit: 256
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
 services:
   jobs-db:
+    <<: *hardening
     # PostgreSQL 16.16 pinned by digest
     image: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
     container_name: jobs-db
-    restart: unless-stopped
+    mem_limit: 1g
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-jobs}
       POSTGRES_USER: ${POSTGRES_USER:-jobs}
@@ -22,15 +34,34 @@ services:
       start_period: 10s
 
   n8n:
+    <<: *hardening
     # n8n 2.49.8 pinned by digest
     image: docker.n8n.io/n8nio/n8n@sha256:9a83f64039070a846723cdf7d95b85db9ad1e6fadb38cad1ca12eceb04e04f33
     container_name: n8n
-    restart: unless-stopped
+    mem_limit: 1536m
     ports:
       - "127.0.0.1:5678:5678"
     environment:
       GENERIC_TIMEZONE: ${GENERIC_TIMEZONE:-Europe/Rome}
       TZ: ${GENERIC_TIMEZONE:-Europe/Rome}
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: "24"
+      EXECUTIONS_DATA_PRUNE_MAX_COUNT: "100"
+      EXECUTIONS_DATA_SAVE_ON_SUCCESS: "none"
+      EXECUTIONS_DATA_SAVE_ON_ERROR: "all"
+      EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS: "true"
+      EXECUTIONS_DATA_SAVE_ON_PROGRESS: "false"
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
+      N8N_PERSONALIZATION_ENABLED: "false"
+      N8N_HIRING_BANNER_ENABLED: "false"
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+      DIGEST_LLM_BASE_URL: ${DIGEST_LLM_BASE_URL:-}
+      DIGEST_LLM_MODEL: ${DIGEST_LLM_MODEL:-}
+      DIGEST_LLM_API_KEY: ${DIGEST_LLM_API_KEY:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - n8n_data:/home/node/.n8n
     networks:
@@ -46,10 +77,11 @@ services:
       start_period: 30s
 
   grafana:
+    <<: *hardening
     # Grafana 13.3.2 pinned by tag and digest
     image: grafana/grafana:13.3.2-ubuntu@sha256:968928c8bc1fa005af703eb608676b5942241a7139848d981086ea83ed96e3c1
     container_name: grafana
-    restart: unless-stopped
+    mem_limit: 768m
     ports:
       - "127.0.0.1:3000:3000"
     volumes:

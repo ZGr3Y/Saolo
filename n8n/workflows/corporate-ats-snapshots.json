@@ -1,0 +1,342 @@
+{
+  "name": "Corporate ATS Snapshots (30m)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 30
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        0,
+        300
+      ],
+      "id": "c5000001-0001-4000-8000-000000000001",
+      "name": "Schedule Trigger (30m)"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        120
+      ],
+      "id": "c5000001-0001-4000-8000-000000000002",
+      "name": "When clicking Execute workflow"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT source_key, connector, board_token, endpoint_url,\n       COALESCE(etag, '') AS etag,\n       COALESCE(last_modified, '') AS last_modified\nFROM ingestion_sources\nWHERE connector IN ('greenhouse', 'lever')\n  AND enabled IS TRUE\n  AND BTRIM(board_token) <> ''\nORDER BY source_key;",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        240,
+        200
+      ],
+      "id": "c5000001-0001-4000-8000-000000000003",
+      "name": "Get Enabled ATS Boards",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.endpoint_url }}",
+        "sendHeaders": true,
+        "specifyHeaders": "json",
+        "jsonHeaders": "={{ JSON.stringify(Object.assign({ 'User-Agent': 'TAP-JobMarketAnalytics-Demo/1.0 (Academic/Non-Commercial)', 'Accept': 'application/json' }, $json.etag ? { 'If-None-Match': $json.etag } : {}, $json.last_modified ? { 'If-Modified-Since': $json.last_modified } : {})) }}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "position": [
+        480,
+        200
+      ],
+      "id": "c5000001-0001-4000-8000-000000000004",
+      "name": "HTTP GET ATS Board"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "c5000002-0001-4000-8000-000000000005",
+              "leftValue": "={{ Number($json.statusCode) === 304 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        720,
+        100
+      ],
+      "id": "c5000001-0001-4000-8000-000000000005",
+      "name": "If 304 Not Modified"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT record_ingestion_source_304($1, $2, $3);",
+        "options": {
+          "queryReplacement": "={{ [ $('Get Enabled ATS Boards').item.json.source_key, String($json.headers?.etag ?? ''), String($json.headers?.['last-modified'] ?? '') ] }}",
+          "queryBatching": "independently"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        960,
+        -20
+      ],
+      "id": "c5000001-0001-4000-8000-000000000006",
+      "name": "Record 304",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "c5000002-0001-4000-8000-000000000007",
+              "leftValue": "={{ Number($json.statusCode) === 200 && (Array.isArray($json.body) || Array.isArray($json.body?.jobs)) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        960,
+        200
+      ],
+      "id": "c5000001-0001-4000-8000-000000000007",
+      "name": "If Valid Snapshot"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM ingest_ats_board_snapshot($1, $2::jsonb, $3, $4);",
+        "options": {
+          "queryReplacement": "={{ [ $('Get Enabled ATS Boards').item.json.source_key, JSON.stringify($json.body), String($json.headers?.etag ?? ''), String($json.headers?.['last-modified'] ?? '') ] }}",
+          "queryBatching": "independently"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        1200,
+        120
+      ],
+      "id": "c5000001-0001-4000-8000-000000000008",
+      "name": "Ingest Board Snapshot",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT record_ingestion_source_error($1, $2);",
+        "options": {
+          "queryReplacement": "={{ [ $('Get Enabled ATS Boards').item.json.source_key, String($json.error?.message ?? (typeof $json.error === 'string' ? $json.error : null) ?? $json.message ?? ('ATS board HTTP ' + ($json.statusCode ?? 'error'))) ] }}",
+          "queryBatching": "independently"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.8,
+      "position": [
+        1440,
+        340
+      ],
+      "id": "c5000001-0001-4000-8000-000000000009",
+      "name": "Record Board Error",
+      "credentials": {
+        "postgres": {
+          "id": "Nnw9FouOjSIkbRP0",
+          "name": "Postgres account"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Schedule Trigger (30m)": {
+      "main": [
+        [
+          {
+            "node": "Get Enabled ATS Boards",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "When clicking Execute workflow": {
+      "main": [
+        [
+          {
+            "node": "Get Enabled ATS Boards",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Enabled ATS Boards": {
+      "main": [
+        [
+          {
+            "node": "HTTP GET ATS Board",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP GET ATS Board": {
+      "main": [
+        [
+          {
+            "node": "If 304 Not Modified",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Board Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If 304 Not Modified": {
+      "main": [
+        [
+          {
+            "node": "Record 304",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "If Valid Snapshot",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Valid Snapshot": {
+      "main": [
+        [
+          {
+            "node": "Ingest Board Snapshot",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Board Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ingest Board Snapshot": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Record Board Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "timezone": "Europe/Rome",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": true,
+    "saveExecutionProgress": false
+  },
+  "id": "CorpATS30m00001",
+  "tags": []
+}
