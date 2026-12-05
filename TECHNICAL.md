@@ -6,7 +6,7 @@ Listings from seven public job boards are ingested by **n8n**, normalized and en
 ![Stack](https://img.shields.io/badge/stack-n8n%20%7C%20PostgreSQL%2016%20%7C%20Grafana%2013-336791)
 ![Sources](https://img.shields.io/badge/sources-6%20(7%20boards)-2ea44f)
 ![Tech dictionary](https://img.shields.io/badge/tech%20dictionary-197%20entries-8250df)
-![Tests](https://img.shields.io/badge/verification-9%20end--to--end%20suites-success)
+![Tests](https://img.shields.io/badge/verification-10%20end--to--end%20suites-success)
 ![No secrets](https://img.shields.io/badge/repo-no%20secrets%2C%20no%20data-lightgrey)
 
 > **Scope note**: this is a demonstrator, not the final TAP project. Every statistic refers **only to the 6 ingested sources** (Greenhouse boards of GitLab and Adyen, the Lever board of Spotify, English-language JobStream listings and the public Jobicy, Himalayas and Arbeitnow feeds), not to the whole job market. `first_seen` is the **first ingestion** into the local database; `published_at` is the publication date declared by the source (when available).
@@ -49,7 +49,7 @@ flowchart LR
 | Principle | What it means here |
 |---|---|
 | **Public and respectful sources** | Only documented, key-free APIs/feeds; an identifying `User-Agent`; conservative frequencies (at most one cycle per hour where required); attribution and a link to the original posting on every row. |
-| **Deterministic and explainable** | Seniority, role domain, technologies and salaries use deterministic SQL rules (never a generative model); every value records its provenance (`seniority_source`, `salary_source`), calibrated and verified on real data. An optional single-call LLM phrases only the daily Telegram digest from aggregated counts, backed by strict fact-drift verification and deterministic template fallback. |
+| **Deterministic and explainable** | Seniority, role domain, technologies and salaries use deterministic SQL rules (never a generative model); every value records its provenance (`seniority_source`, `salary_source`), calibrated and verified on real data. Two optional Telegram workflows use an OpenAI-compatible LLM cleanly separated from analytics: `DailyTgDig00001` phrases the daily aggregate summary from counts with fact-drift verification and template fallback, and `DailyJrCards001` enriches up to 15 daily Junior IT listing excerpts (batched 3 per call, ≤2,200 chars each) using Postgres-authoritative metadata and automatic Postgres-only fallback. |
 | **Efficient** | Never re-download what has not changed (HTTP 304), never rewrite what has not changed (change-detecting upserts), never recompute on every read what can be computed once on write (*Compute-on-Write*). |
 | **Lightweight** | Three containers. Full-text search, classification and analytics live inside PostgreSQL, with no dedicated clusters. |
 | **Secure and reproducible** | Images pinned by digest, constrained containers, a read-only dashboard role, no secrets and no ingested data in the repository: a fresh clone starts from empty volumes and collects its own data. |
@@ -83,6 +83,9 @@ timeline
     Issue 9 · Daily Telegram digest : Junior IT role_domain & daily coverage tracking
                                     : Single-call LLM + verified fallback report store
                                     : Scheduled 00:15 Europe/Rome Telegram delivery
+    Issue 15 · Daily Junior IT brief & cards : QuickChart PNG 7d-vs-day comparison
+                                             : Batched LLM structured cards + Postgres fallback
+                                             : Scheduled 00:20 Europe/Rome delivery (`DailyJrCards001`)
 ```
 
 | Phase | What was done | Why |
@@ -95,8 +98,9 @@ timeline
 | **#6 Calibration** | Multilingual seniority cascade calibrated on real listings, work mode separated from geography, indexed full-text search, new filters. | Make junior and geography analytics reliable and listings searchable by keyword. |
 | **#7 Salaries and technologies** | Salary extraction and normalization to EUR/year, technology dictionary from 53 to 197 entries, discovery of missing technologies, company-name cleanup, salary panels and filter. | Answer "what does it pay?" and stop ignoring technologies outside the dictionary. |
 | **#9 Daily Telegram digest** | `role_domain` (`IT`/`Non-IT`) classification, `ingestion_source_daily_status` coverage tracking, `daily_junior_it_digests` store + fact-drift verifier + deterministic fallback, and scheduled `00:15 Europe/Rome` n8n Telegram workflow (`DailyTgDig00001`). | Deliver one concise, verified daily English summary of junior IT technology demand without duplicate LLM calls, duplicate Telegram sends, or raw listing leaks. |
+| **#15 Daily Junior IT brief & cards** | `daily_junior_it_card_runs` store + `v_daily_junior_it_card_runs`, QuickChart PNG generator, batched LLM structured job-card extractor (3 per call, max 15/day) with Postgres-only fallback, HTML chunker, and scheduled `00:20 Europe/Rome` n8n workflow (`DailyJrCards001`). | Send a daily visual technology comparison PNG and structured, description-grounded Junior IT job cards to Telegram without breaking #9–#14 contracts. |
 
-**Today**: 4 n8n workflows (77 nodes, no `Code` node), 41 SQL functions, 3 triggers and 7 analytical views, a 27-panel dashboard with 9 filters, 9 end-to-end verification suites.
+**Today**: 5 active n8n workflows (91 nodes, no `Code` node), 9 tables, 46 SQL functions, 3 triggers and 8 analytical views, a 27-panel dashboard with 9 filters, 10 end-to-end verification suites.
 
 ### The journey of one listing
 
@@ -170,16 +174,16 @@ Each service runs in its own container on the `jobs-net` Docker network. `compos
 
 ### n8n: ingestion and orchestration
 
-n8n is a node-based workflow orchestrator. Here it decides **when** and **how** each source is queried and when the daily digest is generated and delivered. Three ingestion workflows are split by cadence and protocol (10, 30 and 60 minutes) so one source's hourly limit or a `503` never blocks the others, and a fourth workflow runs daily at `00:15 Europe/Rome` to compile and deliver the Junior IT Telegram digest. Only native nodes are used:
+n8n is a node-based workflow orchestrator. Here it decides **when** and **how** each source is queried and when the daily Telegram reports are generated and delivered. Three ingestion workflows are split by cadence and protocol (10, 30 and 60 minutes) so one source's hourly limit or a `503` never blocks the others, while two daily workflows run at `00:15` (aggregate digest) and `00:20 Europe/Rome` (QuickChart PNG + structured Junior IT job cards). Only native nodes are used:
 
 | Node | Used for |
 |---|---|
 | `Schedule Trigger`, `Manual Trigger` | Scheduled or on-demand runs |
-| `HTTP Request` | `If-None-Match` / `If-Modified-Since` headers, timeouts, 2 retries on `5xx`/`429`; a separate configuration for `HEAD` closure checks; single-call (`retryOnFail: false`) OpenAI-compatible `/chat/completions` digest request |
-| `If`, `Filter` | Routing, e.g. the 304 branch versus the 200 branch, or `should_call_llm` / `delivery_status !== 'delivered'` guards |
+| `HTTP Request` | `If-None-Match` / `If-Modified-Since` headers, timeouts, 2 retries on `5xx`/`429`; `HEAD` closure checks; QuickChart PNG rendering (`POST`); OpenAI-compatible `/chat/completions` calls (`retryOnFail: false`, `neverError: true`) |
+| `If`, `Filter` | Routing, e.g. the 304 branch versus the 200 branch, or `should_call_llm` / `should_send` / `delivery_status !== 'delivered'` guards |
 | `Set`, `Split Out`, `Aggregate` | Reshaping items into one batch per source |
-| `Postgres` | Reading the source registry and calling the database functions (including digest claim/finalize/delivery state functions) |
-| `Telegram` | Delivering the HTML-escaped plain-text daily digest (`sendMessage`, `appendAttribution: false`, `retryOnFail: false`, `onError: continueErrorOutput`) |
+| `Postgres` | Reading the source registry and calling the database functions (including digest and card-run state, batching, formatting, and outcome tracking) |
+| `Telegram` | Delivering the HTML-escaped plain-text digest (`sendMessage`), the QuickChart PNG (`sendPhoto`), and chunked HTML job cards (`appendAttribution: false`, `retryOnFail: false`, `onError: continueErrorOutput`) |
 
 Transformation logic does not live in JavaScript `Code` nodes but in versioned, testable SQL functions: n8n carries the raw JSON to the database, which normalizes it. Successful executions are not stored, logs are pruned after 24 h and telemetry is off, so n8n's internal SQLite stays small.
 
@@ -189,13 +193,13 @@ Almost all project logic lives in [`02-schema.sql`](postgres/init/02-schema.sql)
 
 | Feature | How it is used |
 |---|---|
-| **Tables and constraints** | 8 tables with `CHECK` constraints and foreign keys: `job_listings` (key `(source, source_id)`, enumerations, experience years, salaries and `removed`/`removed_at` consistency), `job_technologies`, `tech_dictionary`, `currency_rates`, `ingestion_sources` (ETags, checkpoints and health counters), `ingestion_checkpoints`, `ingestion_source_daily_status` (daily coverage), and `daily_junior_it_digests` (`generation_mode`, `llm_call_count` `0..1`, and `chk_daily_digest_delivery_consistency`). |
+| **Tables and constraints** | 9 tables with `CHECK` constraints and foreign keys: `job_listings` (key `(source, source_id)`, enumerations, experience years, salaries and `removed`/`removed_at` consistency), `job_technologies`, `tech_dictionary`, `currency_rates`, `ingestion_sources` (ETags, checkpoints and health counters), `ingestion_checkpoints`, `ingestion_source_daily_status` (daily coverage), `daily_junior_it_digests` (`generation_mode`, `llm_call_count` `0..1`, and `chk_daily_digest_delivery_consistency`), and `daily_junior_it_card_runs` (`chk_daily_jr_cards_delivery_consistency`). |
 | **JSONB** | Batch functions (`upsert_job_listings_batch`, `ingest_ats_board_snapshot`, `apply_job_removals_batch`) take a whole JSON array and expand it with `jsonb_to_recordset` / `jsonb_array_elements`: one call writes a whole feed. |
 | **`INSERT … ON CONFLICT` + `IS DISTINCT FROM`** | Upserts that preserve `first_seen`, ignore out-of-order updates and skip unchanged rows (no MVCC churn). |
 | **PL/pgSQL and triggers** | A `BEFORE INSERT OR UPDATE` trigger (*Compute-on-Write*) runs the classifiers only when their inputs change; an `AFTER` trigger materializes technologies; a dictionary trigger re-tags the corpus when a technology is added or edited. |
 | **Regular expressions (ARE)** | HTML cleanup, multilingual seniority cascade, experience years, bounded technology matching with exclusion lists, salary amounts and periods with lookahead/lookbehind. |
 | **Full-text search** | Weighted `tsvector` (title A, company B, description C) with a **GIN** index, queried with `websearch_to_tsquery`: `"phrases"`, `OR` and `-exclusions`, never interpreted as SQL. |
-| **Analytical views** | `v_job_listings_enriched`, `v_job_locations`, `v_job_technologies`, `v_job_listings_table`, `v_source_health`, `v_tech_candidates` (which the dashboard reads exclusively), plus `v_daily_junior_it_digests` (daily digest store view). |
+| **Analytical views** | `v_job_listings_enriched`, `v_job_locations`, `v_job_technologies`, `v_job_listings_table`, `v_source_health`, `v_tech_candidates` (which the dashboard reads exclusively), plus `v_daily_junior_it_digests` and `v_daily_junior_it_card_runs`. |
 | **In-database security** | `SECURITY INVOKER` functions with a locked `search_path`, `security_invoker` views, a `SELECT`-only `grafana_reader` with forced read-only transactions and a 10 s `statement_timeout`. |
 
 ### Grafana: exploration
@@ -208,7 +212,7 @@ Each phase has a `tests/verify_*.sh` script that runs against the live stack. Ba
 
 ### What was deliberately left out
 
-Kafka, Spark, Elasticsearch/Kibana and LLM-based listing parsers, typical of larger pipelines, were **excluded on purpose**. With a few thousand listings and updates at most every 10 minutes, PostgreSQL handles buffering, processing and full-text search in one service, and three containers are easier to explain, verify and maintain. For seniority, role domain, technologies and salaries, deterministic SQL rules were preferred to generative models: reproducible results, declared provenance, no hallucinations, zero cost. An optional single-call OpenAI-compatible summarizer is used *only* to phrase the daily Junior IT Telegram digest from aggregated counts, backed by strict fact-drift verification and deterministic template fallback.
+Kafka, Spark, Elasticsearch/Kibana and LLM-based listing parsers, typical of larger pipelines, were **excluded on purpose**. With a few thousand listings and updates at most every 10 minutes, PostgreSQL handles buffering, processing and full-text search in one service, and three containers are easier to explain, verify and maintain. For seniority, role domain, technologies and salaries, deterministic SQL rules were preferred to generative models: reproducible results, declared provenance, no hallucinations, zero cost. An optional OpenAI-compatible summarizer is used *only* for the two Telegram workflows — never for database classification, analytics, or Grafana: `DailyTgDig00001` phrases the aggregate digest strictly from counts with fact-drift verification and template fallback, while `DailyJrCards001` optionally extracts concise per-card bullets from up to 15 Junior IT description excerpts (3 per call) backed by Postgres-authoritative metadata and automatic Postgres-only fallback.
 
 ---
 
@@ -224,21 +228,23 @@ flowchart LR
         HM["Himalayas"]
         AN["Arbeitnow (EU)"]
     end
-    subgraph N8N["n8n · 4 modular workflows"]
+    subgraph N8N["n8n · 5 modular workflows"]
         W30["Corporate ATS Snapshots<br/>every 30 min"]
         W10["JobStream Incremental<br/>every 10 min"]
         W60["Public Job Feeds and<br/>Closure Checks · every 60 min"]
         WDG["Daily Junior IT Telegram Digest<br/>00:15 Europe/Rome"]
+        WCD["Daily Junior IT Brief & Cards<br/>00:20 Europe/Rome"]
     end
     subgraph DB["PostgreSQL 16 · database jobs"]
         REG[("ingestion_sources<br/>registry · ETag · checkpoint · errors")]
         JL[("job_listings<br/>Compute-on-Write")]
         JT[("job_technologies")]
         DG[("daily_junior_it_digests<br/>aggregated summary + delivery guard")]
+        CR[("daily_junior_it_card_runs<br/>chart + card delivery runs")]
         V["Analytical views<br/>security_invoker"]
     end
     GF["Grafana 13.3.2<br/>Job Market Analytics<br/>(grafana_reader, read-only)"]
-    TG["Telegram Bot API<br/>HTML digest delivery"]
+    TG["Telegram Bot API<br/>HTML digest, PNG chart & cards"]
     GH & LV --> W30
     JS --> W10
     JC & HM & AN --> W60
@@ -250,7 +256,9 @@ flowchart LR
     V --> GF
     JL & JT & REG --> DG
     WDG <--> DG
-    WDG --> TG
+    JL & JT --> CR
+    WCD <--> CR
+    WDG & WCD --> TG
 ```
 
 ### Active sources
@@ -291,6 +299,7 @@ Shared Docker network: `jobs-net` (`external: true` in `compose.yaml`).
 │   ├── jobstream-incremental.json    # JobStream Incremental Ingestion (10m)
 │   ├── public-job-feeds.json         # Public Job Feeds & Closure Checks (60m)
 │   ├── daily-telegram-digest.json    # Daily Junior IT Telegram Digest (00:15 Europe/Rome)
+│   ├── daily-junior-it-cards.json    # Daily Junior IT Brief & Cards (00:20 Europe/Rome)
 │   └── job-market-ingestion.json     # legacy monolithic workflow, RETIRED (active: false)
 ├── grafana/
 │   ├── dashboards/job-market-analytics.json        # provisioned dashboard (uid job-market-analytics)
@@ -395,6 +404,20 @@ erDiagram
         timestamptz delivered_at
         int delivery_attempts
     }
+    daily_junior_it_card_runs {
+        date report_date PK
+        text timezone
+        int cohort_size
+        int cards_selected
+        bool chart_sent
+        int messages_sent
+        int llm_batch_calls
+        int llm_cards_enriched
+        int fallback_cards
+        text delivery_status
+        timestamptz delivered_at
+        int delivery_attempts
+    }
 ```
 
 Columns marked *derived* are computed by the `BEFORE` trigger (Compute-on-Write), never by n8n and never at dashboard read time.
@@ -403,7 +426,7 @@ Columns marked *derived* are computed by the `BEFORE` trigger (Compute-on-Write)
 
 ## n8n workflows
 
-Four independent, published and active workflows (`Europe/Rome`), each with a `Schedule Trigger` and a `Manual Trigger`. Every ingestion source is isolated: a network, HTTP or SQL error is recorded with `record_ingestion_source_error()` without stopping the others.
+Five independent, published and active workflows (`Europe/Rome`), each with a `Schedule Trigger` and a `Manual Trigger`. Every ingestion source is isolated: a network, HTTP or SQL error is recorded with `record_ingestion_source_error()` without stopping the others.
 
 ```mermaid
 flowchart TD
@@ -420,6 +443,7 @@ flowchart TD
 - **`JobStream Incremental Ingestion (10m)`**: persistent checkpoint in `ingestion_sources` with a 5-minute overlap (`updated-after` in `Europe/Stockholm`), an active branch (`identified_language = 'en'`) aggregated into one batch upsert, a removal branch applied with `apply_job_removals_batch()` only to tracked records, monotonic progress with `advance_jobstream_checkpoint()`.
 - **`Public Job Feeds & Closure Checks (60m)`**: Jobicy (up to 2 pages), Himalayas (up to 3 pages) and Arbeitnow with conditional requests and one batch upsert per source; `sweep_expired_job_listings()` closes listings whose `expires_at` has passed; at most **15 `HEAD` requests per hour** (`select_stale_paginated_urls`) check Jobicy/Arbeitnow URLs not checked for 24 h: `404`/`410` → removed, `200` → alive, anything else ignored.
 - **`Daily Junior IT Telegram Digest` (`DailyTgDig00001`, daily at `00:15 Europe/Rome`)**: runs entirely on 12 native n8n nodes (no `Code` nodes) using runtime env vars (`N8N_BLOCK_ENV_ACCESS_IN_NODE=false`, `host.docker.internal:host-gateway` for local Ollama/llama.cpp). `Prepare Daily Digest` calls `prepare_daily_junior_it_digest()` for yesterday in `Europe/Rome` (or `$env.DIGEST_REPORT_DATE` when set); if `should_call_llm` is true, `HTTP POST LLM Chat Completions` sends at most **1** request (`retryOnFail: false`, optional `Authorization: Bearer` when `DIGEST_LLM_API_KEY` is non-empty) and `Finalize Daily Digest` validates or falls back via `finalize_daily_junior_it_digest()`. If `delivery_status !== 'delivered'`, `If Telegram Configured` verifies `$env.TELEGRAM_CHAT_ID`, sends HTML-escaped plain text via `Send Telegram Digest` (`Telegram Digest Bot` credential, `parse_mode: "HTML"`, `appendAttribution: false`, `disable_web_page_preview: true`, `retryOnFail: false`, `onError: "continueErrorOutput"`), and persists the outcome via `mark_daily_digest_delivered()` or `mark_daily_digest_delivery_failed()`. Retries after a Telegram failure reuse the persisted digest without calling the LLM again, and runs after `'delivered'` exit cleanly with zero duplicate sends.
+- **`Daily Junior IT Brief & Cards` (`DailyJrCards001`, daily at `00:20 Europe/Rome`)**: runs entirely on 14 native n8n nodes (no `Code` nodes) separately from `DailyTgDig00001`. `Prepare Brief & Chart` calls `prepare_daily_junior_it_brief_chart()`, checks `daily_junior_it_card_runs` idempotency (`already_delivered`), and builds a QuickChart Chart.js v2 horizontal bar payload comparing top 7-day vs daily Junior IT technologies. If `should_send`, `HTTP POST QuickChart PNG` renders a PNG chart sent via `Send Telegram Chart Photo` (`sendPhoto`), falling back to `Send Telegram Brief Fallback` if QuickChart fails. `Get Card Batches` (`get_daily_junior_it_card_batches(batch_size=3, max_cards=15)`) partitions selected Junior IT listings into batches of 3 (excerpts truncated to 2,200 chars), calls `HTTP POST LLM Card Batch` when `DIGEST_LLM_*` is configured (`max_tokens: 4500`, `retryOnFail: false`, `neverError: true`), merges Postgres-authoritative title/company/location/work-mode/salary/tech/URL metadata with extracted bullets or automatic Postgres-only fallback in `format_daily_junior_it_card_batch_messages()` (escaped via `escape_telegram_html()`, chunked ≤3,800 chars), delivers messages with `Send Telegram Card Batch`, and records run telemetry via `record_daily_junior_it_cards_outcome()`.
 
 ```mermaid
 flowchart TD
@@ -729,8 +753,8 @@ flowchart LR
 
 - **Containers**: images pinned by digest, `no-new-privileges`, `pids_limit`, memory limits, rotated logs, ports exposed on `127.0.0.1` only, no secrets in the repository (`.env` ignored; Telegram bot token kept solely in n8n Credentials `"Telegram Digest Bot"`).
 - **Database**: Grafana uses the `grafana_reader` role with `SELECT` only, `default_transaction_read_only = on`, `statement_timeout = 10s` and `idle_in_transaction_session_timeout = 30s`. All functions are `SECURITY INVOKER` with a locked `search_path`; all views are `security_invoker = true`.
-- **Dashboard & Digest**: every dashboard variable is interpolated with `${var:sqlstring}` (Grafana's SQL escaping); free-text search goes through `websearch_to_tsquery`, which never interprets the input as SQL or as arbitrary `tsquery` syntax. The optional LLM digest call receives strictly aggregated counts (`cohort_summary`), never raw listing rows, URLs, or personal/CV data, and Telegram delivery escapes `&`, `<`, `>` for `parse_mode = HTML`.
-- **Data**: ingested production `job_listings` rows are never deleted (soft removal with `removed_at`); SQL unit seams run inside transactions closed with `ROLLBACK`, while cross-process Python CLI / n8n E2E tests (`verify_daily_digest.sh`, `verify_telegram_digest.sh`, plus live n8n sync runs) isolate synthetic `tdd_*` / `2024-08-*` / `2099-*` fixtures and remove only those synthetic fixtures on `EXIT`. No ingested data is versioned in Git.
+- **Dashboard & Telegram workflows**: every dashboard variable is interpolated with `${var:sqlstring}` (Grafana's SQL escaping); free-text search goes through `websearch_to_tsquery`, which never interprets the input as SQL or as arbitrary `tsquery` syntax. `DailyTgDig00001` sends strictly aggregated counts (`cohort_summary`) to the LLM; `DailyJrCards001` sends only bounded public job-description excerpts (`description_excerpt` ≤2,200 chars, batched 3 per call, never personal/CV data) and always keeps Postgres-authoritative metadata and URLs separate from LLM extraction. Both Telegram workflows escape `&`, `<`, `>`, `"` for `parse_mode = HTML`.
+- **Data**: ingested production `job_listings` rows are never deleted (soft removal with `removed_at`); SQL unit seams run inside transactions closed with `ROLLBACK`, while cross-process Python CLI / n8n E2E tests (`verify_daily_digest.sh`, `verify_telegram_digest.sh`, `verify_junior_it_cards.sh`, plus live n8n sync runs) isolate synthetic `tdd_*` / `2024-08-*` / `2099-*` fixtures and remove only those synthetic fixtures on `EXIT`. No ingested data is versioned in Git.
 
 ### Attribution and terms of use
 
@@ -740,7 +764,7 @@ Every row of the listings table carries `source_attribution` (from `ingestion_so
 
 ## Verification
 
-The scripts in `tests/` run against the started stack (`jobs-db`, `n8n`, `grafana`). SQL unit seams run synthetic fixtures in transactions closed with `ROLLBACK` and real-corpus audits in `READ ONLY` transactions, while cross-process Python CLI / n8n E2E suites (`verify_daily_digest.sh`, `verify_telegram_digest.sh`, plus live n8n sync runs) isolate synthetic `tdd_*` / `2024-08-*` / `2099-*` fixtures and remove only those synthetic fixtures on `EXIT`.
+The scripts in `tests/` run against the started stack (`jobs-db`, `n8n`, `grafana`). SQL unit seams run synthetic fixtures in transactions closed with `ROLLBACK` and real-corpus audits in `READ ONLY` transactions, while cross-process Python CLI / n8n E2E suites (`verify_daily_digest.sh`, `verify_telegram_digest.sh`, `verify_junior_it_cards.sh`, plus live n8n sync runs) isolate synthetic `tdd_*` / `2024-08-*` / `2099-*` fixtures and remove only those synthetic fixtures on `EXIT`.
 
 ```mermaid
 flowchart LR
@@ -761,6 +785,7 @@ bash tests/verify_salary_tech.sh      # salaries, company names, extended dictio
 bash tests/verify_junior_it_cohort.sh # role_domain IT/Non-IT classification, daily coverage, Europe/Rome counts, Grafana parity
 bash tests/verify_daily_digest.sh    # daily digest store, template/verifier, single-call LLM, privacy & fallback
 bash tests/verify_telegram_digest.sh # compose/env/workflow contracts, live n8n 3-run Telegram delivery guard & E2E
+bash tests/verify_junior_it_cards.sh # DailyJrCards001 contracts, SQL batching/chart/chunking seams & E2E
 ```
 
 | Suite | What it proves |
@@ -774,6 +799,7 @@ bash tests/verify_telegram_digest.sh # compose/env/workflow contracts, live n8n 
 | `verify_junior_it_cohort.sh` | `role_domain` (`IT` vs `Non-IT`) classification including department fallback and non-IT roles mentioning software products; `ingestion_source_daily_status` and `get_daily_source_coverage` (`complete` vs `incomplete` and historical fallback); `Europe/Rome` half-open day boundaries and DST transitions; repeated technology mentions deduplicated per listing and zero-tech junior IT rows kept in cohort denominator; empty-day zero counts; read-only live corpus audit; exact numerical parity between Grafana Panels 1, 3, 12, 13 (`grafana_reader`) and `get_daily_junior_it_cohort_summary` / `get_daily_junior_it_tech_counts`. |
 | `verify_daily_digest.sh` | `daily_junior_it_digests` constraints and `v_daily_junior_it_digests` (`security_invoker`, `grafana_reader` `SELECT` only); `SECURITY INVOKER` + locked `search_path` on all digest functions; deterministic template rendering and `verify_daily_junior_it_digest_text` guards (parent-substring masking, lowercase prose, majority boundaries, mandatory-skill rejection, coverage warning); end-to-end `scripts/generate_daily_digest.py` runs against an ephemeral local mock OpenAI HTTP server verifying aggregated-metrics-only payload privacy, single-call idempotency, keyless vs Bearer auth, small samples, empty days, incomplete coverage, all 5 unavailability modes, all 5 fact-drift modes, delivery transitions, and zero leaked fixtures. |
 | `verify_telegram_digest.sh` | Static contract validation for `compose.yaml` (`N8N_BLOCK_ENV_ACCESS_IN_NODE=false`, `DIGEST_LLM_*`, `TELEGRAM_CHAT_ID`, `host.docker.internal:host-gateway`, retained hardening & pruning env), `.env.example`, and `n8n/workflows/daily-telegram-digest.json` (12 native nodes, `00:15 Europe/Rome` schedule, no `Code` node, no hardcoded secrets); live n8n SQLite published/active check on `DailyTgDig00001`; SQL delivery-guard state transitions in `ROLLBACK`; full 3-run `n8n execute` E2E test against an ephemeral mock OpenAI + Telegram server inside `n8n` (`tg_502` → `failed` → `tg_ok` retry without a duplicate LLM call → `delivered` skip on rerun) with zero leaked DB or n8n SQLite rows. |
+| `verify_junior_it_cards.sh` | Static contract validation for `n8n/workflows/daily-junior-it-cards.json` (14 native nodes, `00:20 Europe/Rome` schedule, no `Code` node, no hardcoded secrets); live n8n SQLite published/active check on both `DailyJrCards001` and `DailyTgDig00001`; SQL unit seams in `ROLLBACK` for `escape_telegram_html`, `prepare_daily_junior_it_brief_chart`, `get_daily_junior_it_card_batches` (ordering, `max_cards`, batch splitting), `format_daily_junior_it_card_batch_messages` (HTML escaping, LLM/fallback handling, ≤3,800-char chunking), `record_daily_junior_it_cards_outcome`, and `v_daily_junior_it_card_runs` privileges; full mock `n8n execute` E2E test (`2099-01-16` fixture with QuickChart PNG `sendPhoto`, 3 LLM batches for 7 cards, idempotent rerun skip) with zero leaked rows. |
 
 ---
 
@@ -795,7 +821,7 @@ docker compose ps
 docker exec -i jobs-db psql -v ON_ERROR_STOP=1 -U jobs -d jobs < postgres/init/02-schema.sql
 ```
 
-4. In the n8n UI (`http://localhost:5678`), create a **Telegram API** credential named `Telegram Digest Bot` storing your BotFather token (never put the bot token in `.env` or Git!), and ensure the `Send Telegram Digest` node in `Daily Junior IT Telegram Digest` references it. Import and publish `n8n/workflows/daily-telegram-digest.json` if not yet imported.
+4. In the n8n UI (`http://localhost:5678`), create a **Telegram API** credential named `Telegram Digest Bot` storing your BotFather token (never put the bot token in `.env` or Git!), and ensure both Telegram workflows (`Daily Junior IT Telegram Digest` and `Daily Junior IT Brief & Cards`) reference it. Import and publish `n8n/workflows/daily-telegram-digest.json` and `n8n/workflows/daily-junior-it-cards.json` if not yet imported.
 
 ### Fresh install on a new host
 
@@ -822,7 +848,7 @@ cp .env.example .env
 cp grafana/provisioning/datasources/postgres.yaml.example grafana/provisioning/datasources/postgres.yaml
 ```
 
-4. Start the stack, then import and publish the four active n8n workflows (`corporate-ats-snapshots.json`, `jobstream-incremental.json`, `public-job-feeds.json`, `daily-telegram-digest.json` in `n8n/workflows/`), configuring the `Postgres account` and `Telegram Digest Bot` credentials in the n8n UI (`http://localhost:5678`). Never store the Telegram bot token in `.env` or Git, and do not publish the legacy `job-market-ingestion.json` workflow.
+4. Start the stack, then import and publish the five active n8n workflows (`corporate-ats-snapshots.json`, `jobstream-incremental.json`, `public-job-feeds.json`, `daily-telegram-digest.json`, `daily-junior-it-cards.json` in `n8n/workflows/`), configuring the `Postgres account` and `Telegram Digest Bot` (shared by both Telegram workflows) credentials in the n8n UI (`http://localhost:5678`). Never store the Telegram bot token in `.env` or Git, and do not publish the legacy `job-market-ingestion.json` workflow.
 
 ---
 
